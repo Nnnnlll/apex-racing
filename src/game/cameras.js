@@ -1,0 +1,140 @@
+import * as THREE from 'three';
+
+export const CAMERA_MODES = ['chase', 'hood', 'bumper', 'cockpit'];
+export const CAMERA_MODE_LABELS = { chase: '追尾镜头', hood: '车头盖镜头', bumper: '保险杠镜头', cockpit: '座舱镜头' };
+
+const MOUNT_CFG = {
+  hood: { r: 0, f: 0.85, u: 0.56, lf: 18, lu: 0.25, lr: 0, sh: 0.5 },
+  bumper: { r: 0, f: 2.15, u: -0.15, lf: 22, lu: -0.05, lr: 0, sh: 0.4 },
+  cockpit: { r: -0.34, f: -0.02, u: 0.28, lf: 16, lu: 0.08, lr: -0.3, sh: 0.35 },
+};
+
+export class CameraController {
+  constructor(camera) {
+    this.camera = camera;
+    this.mode = 'chase';
+    this.currentPos = new THREE.Vector3(0, 4, 10);
+    this.currentLook = new THREE.Vector3(0, 1, 0);
+    this.tvIndex = this.tvSwitchTimer = this.shakeAmt = this._longG = this._apexLead = this._boostFov = 0;
+    this.orbitAngle = Math.PI + 0.55;
+    this._targetPos = new THREE.Vector3();
+    this._targetLook = new THREE.Vector3();
+    this._fwd = new THREE.Vector3();
+    this._up = new THREE.Vector3();
+    this._right = new THREE.Vector3();
+  }
+
+  setMode(mode) { if (CAMERA_MODES.includes(mode)) this.mode = mode; }
+  cycleMode() { this.mode = CAMERA_MODES[(CAMERA_MODES.indexOf(this.mode) + 1) % CAMERA_MODES.length]; return this.mode; }
+  _isMobileLandscape() { return typeof window !== 'undefined' && (window.visualViewport?.height || window.innerHeight) <= 540 && this.camera.aspect > 1.75; }
+
+  snapToCar(carPhys) {
+    this._fwd.set(0, 0, -1).applyQuaternion(carPhys.quat);
+    this._up.set(0, 1, 0).applyQuaternion(carPhys.quat);
+    const mob = this._isMobileLandscape();
+    this.currentPos.copy(carPhys.pos).addScaledVector(this._fwd, mob ? -6.05 : -6.2).addScaledVector(this._up, mob ? 2.08 : 2.0);
+    this.currentLook.copy(carPhys.pos).addScaledVector(this._fwd, mob ? 7.5 : 6.0).addScaledVector(this._up, mob ? -1.48 : 0.7);
+    this._longG = this._apexLead = this._boostFov = 0;
+  }
+
+  updateRace(dt, elapsed, carPhys, lookBack = false) {
+    this._fwd.set(0, 0, -1).applyQuaternion(carPhys.quat);
+    this._up.set(0, 1, 0).applyQuaternion(carPhys.quat);
+    this._right.set(1, 0, 0).applyQuaternion(carPhys.quat);
+    const tel = carPhys.telemetry;
+    const speedNorm = THREE.MathUtils.clamp(tel.speedAbs / 85, 0, 1);
+    const boosting = !!tel.boosting;
+
+    // Acceleration squat / braking dive, corner apex-look lead, nitro FOV warp & rumble
+    this._longG = THREE.MathUtils.lerp(this._longG, tel.gLong || 0, Math.min(1, dt * 7.5));
+    const apexTarget = THREE.MathUtils.clamp((-(carPhys.steerAngle || 0) * 2.1 + (tel.gLat || 0) * 0.42) * (0.35 + speedNorm * 0.65), -1.55, 1.55);
+    this._apexLead = THREE.MathUtils.lerp(this._apexLead, apexTarget, Math.min(1, dt * 6.5));
+    this._boostFov = THREE.MathUtils.lerp(this._boostFov, boosting ? 7.0 : 0.0, Math.min(1, dt * (boosting ? 9.5 : 5.0)));
+
+    const targetShake = speedNorm * 0.025 + (tel.onGrass ? 0.065 : 0) + (tel.wallHit || 0) * 0.14 + (boosting ? 0.032 : 0);
+    this.shakeAmt = THREE.MathUtils.lerp(this.shakeAmt, targetShake, Math.min(1, dt * 11));
+    const sx = (Math.sin(elapsed * 43.1) * 0.6 + Math.cos(elapsed * 67.3) * 0.4) * this.shakeAmt;
+    const sy = (Math.cos(elapsed * 51.7) * 0.6 + Math.sin(elapsed * 83.9) * 0.4) * this.shakeAmt;
+
+    const isUltraWide = this.camera.aspect > 1.95;
+    let targetFov = this.mode === 'chase' ? THREE.MathUtils.lerp(62, 80, speedNorm)
+      : this.mode === 'cockpit' ? THREE.MathUtils.lerp(68, 78, speedNorm) : THREE.MathUtils.lerp(66, 84, speedNorm);
+    if (isUltraWide) targetFov = Math.max(54, targetFov - 4);
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov + this._boostFov, Math.min(1, dt * 6.5));
+    this.camera.updateProjectionMatrix();
+
+    if (lookBack) {
+      this._targetPos.copy(carPhys.pos).addScaledVector(this._fwd, 5.4).addScaledVector(this._up, 1.85);
+      this._targetLook.copy(carPhys.pos).addScaledVector(this._fwd, -8.0).addScaledVector(this._up, 0.8);
+      this.camera.position.copy(this._targetPos);
+      this.camera.lookAt(this._targetLook);
+      return;
+    }
+
+    if (this.mode === 'chase') {
+      const mob = this._isMobileLandscape();
+      const squat = THREE.MathUtils.clamp(this._longG * 0.3, -0.34, 0.48) + (boosting ? 0.28 : 0);
+      const dist = (mob ? THREE.MathUtils.lerp(6.05, 6.5, speedNorm) : THREE.MathUtils.lerp(6.1, 6.75, speedNorm) - (isUltraWide ? 0.45 : 0)) + squat;
+      const height = (mob ? THREE.MathUtils.lerp(2.08, 1.96, speedNorm) : THREE.MathUtils.lerp(1.9, 1.82, speedNorm)) - THREE.MathUtils.clamp(this._longG * 0.05, -0.08, 0.08);
+      this._targetPos.copy(carPhys.pos).addScaledVector(this._fwd, -dist).addScaledVector(this._right, THREE.MathUtils.clamp((tel.gLat || 0) * 0.22, -0.45, 0.45));
+      this._targetPos.y = carPhys.pos.y + height;
+      this._targetLook.copy(carPhys.pos).addScaledVector(this._fwd, 7.5).addScaledVector(this._right, this._apexLead);
+      this._targetLook.y = carPhys.pos.y + (mob ? -1.48 : 0.72) + THREE.MathUtils.clamp(this._longG * 0.14, -0.2, 0.12);
+      this.currentPos.lerp(this._targetPos, 1 - Math.exp(-9.5 * dt));
+      this.currentLook.lerp(this._targetLook, 1 - Math.exp(-14.0 * dt));
+      this.camera.position.set(this.currentPos.x + sx, this.currentPos.y + sy, this.currentPos.z);
+      this.camera.lookAt(this.currentLook);
+      this.camera.up.set(0, 1, 0);
+    } else {
+      const cfg = MOUNT_CFG[this.mode] || MOUNT_CFG.hood;
+      this.camera.position.copy(carPhys.pos).addScaledVector(this._right, cfg.r).addScaledVector(this._fwd, cfg.f).addScaledVector(this._up, cfg.u);
+      this.camera.position.x += sx * cfg.sh;
+      this.camera.position.y += sy * cfg.sh;
+      this._targetLook.copy(carPhys.pos).addScaledVector(this._right, cfg.lr + this._apexLead * 0.55).addScaledVector(this._fwd, cfg.lf).addScaledVector(this._up, cfg.lu);
+      this.camera.lookAt(this._targetLook);
+      this.camera.up.copy(this._up);
+    }
+  }
+
+  updateTV(dt, targetPos, tvCameras) {
+    if (!tvCameras?.length) return;
+    this.tvSwitchTimer -= dt;
+    let bestIdx = this.tvIndex, bestD2 = Infinity;
+    for (let i = 0; i < tvCameras.length; i++) {
+      const d2 = tvCameras[i].pos.distanceToSquared(targetPos);
+      if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
+    }
+    if (bestIdx !== this.tvIndex && this.tvSwitchTimer <= 0) { this.tvIndex = bestIdx; this.tvSwitchTimer = 1.6; }
+    this.camera.position.copy((tvCameras[this.tvIndex] || tvCameras[0]).pos);
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, THREE.MathUtils.clamp(58 - Math.sqrt(bestD2) * 0.25, 22, 52), Math.min(1, dt * 4));
+    this.camera.updateProjectionMatrix();
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(targetPos.x, targetPos.y + 0.4, targetPos.z);
+  }
+
+  snapShowroom(centerPos) {
+    this.camera.fov = this._isMobileLandscape() ? 40 : 42;
+    this.camera.updateProjectionMatrix();
+    this.updateShowroom(0, centerPos, 0);
+  }
+
+  updateShowroom(dt, centerPos, dragDelta = 0) {
+    this.orbitAngle += dt * 0.28 + dragDelta;
+    const mob = this._isMobileLandscape();
+    const sinA = Math.sin(this.orbitAngle), cosA = Math.cos(this.orbitAngle);
+    this.camera.position.set(centerPos.x + sinA * (mob ? 6.2 : 6.5), centerPos.y + (mob ? 0.85 : 1.15), centerPos.z + cosA * (mob ? 6.2 : 6.5));
+    if (mob) {
+      this._fwd.set(-sinA, 0, -cosA).normalize();
+      this._up.set(0, 1, 0);
+      this._right.crossVectors(this._fwd, this._up).normalize();
+      this.camera.position.addScaledVector(this._right, 0.3625);
+      this._targetLook.set(centerPos.x, centerPos.y - 0.16, centerPos.z).addScaledVector(this._right, 1.45);
+    } else {
+      this._targetLook.set(centerPos.x, centerPos.y - 1.08, centerPos.z);
+    }
+    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, mob ? 40 : 42, Math.min(1, dt * 6));
+    this.camera.updateProjectionMatrix();
+    this.camera.up.set(0, 1, 0);
+    this.camera.lookAt(this._targetLook);
+  }
+}

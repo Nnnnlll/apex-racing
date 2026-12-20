@@ -1,0 +1,454 @@
+import './ui/style.css';
+import * as THREE from 'three';
+import { GameLoop } from './core/loop.js';
+import { InputManager } from './core/input.js';
+import { settings, QUALITY_PRESETS, AI_DIFFICULTY_MULT } from './core/settings.js';
+import { GameRenderer } from './render/renderer.js';
+import { EnvironmentSystem } from './render/environment.js';
+import { createTextures } from './world/textures.js';
+import { TRACK_DEFS, getTrackDef } from './world/trackDefs.js';
+import { buildTrack } from './world/track.js';
+import { buildTerrainMesh } from './world/terrain.js';
+import { buildScenery } from './world/scenery.js';
+import { AI_DRIVERS, getCarSpec } from './vehicle/carSpecs.js';
+import { VehiclePhysics, resolveCarCollisions } from './vehicle/vehiclePhysics.js';
+import { loadCarBaseAsset, CarVisual } from './vehicle/carVisual.js';
+import { buildRacingLine, AIDriver } from './vehicle/ai.js';
+import { RaceManager } from './game/raceManager.js';
+import { CameraController, CAMERA_MODE_LABELS } from './game/cameras.js';
+import { ParticleSystem } from './fx/particles.js';
+import { SkidmarkSystem } from './fx/skidmarks.js';
+import { AudioEngine } from './audio/audio.js';
+import { UIScreens } from './ui/screens.js';
+import { GameHUD } from './ui/hud.js';
+
+const params = new URLSearchParams(window.location.search);
+const AUTO_DRIVE = params.has('autodrive'), DEBUG_MODE = params.has('debug');
+const pick = (k, list) => { const v = params.get(k); return v && list.includes(v) ? v : null; };
+const Q_QUAL = pick('quality', Object.keys(QUALITY_PRESETS)), Q_TRACK = pick('track', TRACK_DEFS.map((t) => t.id));
+const Q_TIME = pick('time', ['noon', 'dusk', 'night']), Q_WEATHER = pick('weather', ['clear', 'rain']);
+const Q_SCREEN = pick('screen', ['menu', 'car', 'track']), Q_MODE = pick('mode', ['gp', 'elimination', 'time_trial', 'free']);
+const Q_TOUCH = params.get('touch') === '1' ? 'on' : params.get('touch') === '0' ? 'off' : null;
+const IS_COARSE = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches;
+
+const APP = { LOADING: 'LOADING', MENU: 'MENU', CAR_SELECT: 'CAR_SELECT', TRACK_SELECT: 'TRACK_SELECT', RACING: 'RACING', PAUSED: 'PAUSED', RESULTS: 'RESULTS', REPLAY: 'REPLAY' };
+const AI_ASSISTS = { abs: true, tcs: true, esc: true, autoShift: true, steerAssist: true };
+const HOLD_IN = { throttle: 0, brake: 0, steer: 0, handbrake: true, boost: false, slipstreamFactor: 0, lockFirstGear: true, shiftUp: false, shiftDown: false };
+const ELIM_IN = { throttle: 0, brake: 0.65, steer: 0, handbrake: true, boost: false, slipstreamFactor: 0, shiftUp: false, shiftDown: false };
+
+class ApexGame {
+  constructor() {
+    this.canvas = document.getElementById('game-canvas');
+    this.uiRoot = document.getElementById('ui');
+    this.state = APP.LOADING;
+    this.prevModalOrigin = 'menu';
+    const defQ = QUALITY_PRESETS[settings.get().quality] ? settings.get().quality : 'high';
+    this.sessionQuality = Q_QUAL || (IS_COARSE && (defQ === 'high' || defQ === 'ultra') ? 'medium' : defQ);
+    this.sessionTrack = Q_TRACK; this.sessionTime = Q_TIME; this.sessionWeather = Q_WEATHER; this.sessionTouch = Q_TOUCH;
+    this._savedExposure = null;
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.15, 12000);
+    this.camCtrl = new CameraController(this.camera);
+    this.showroomScene = new THREE.Scene();
+    this.showroomScene.background = new THREE.Color(0x0b0e12);
+    this.showroomScene.fog = new THREE.FogExp2(0x0b0e12, 0.045);
+    this.showroomTurntable = this.showroomCar = null;
+    this.showroomDrag = 0;
+    this._showroomCenter = new THREE.Vector3(0, 0.75, 0);
+    this.racers = []; this._allPhys = [];
+    this.input = new InputManager();
+    this.audio = new AudioEngine();
+    this.currentMode = Q_MODE || 'gp';
+    this._debugTick = 0; this._lastCalloutText = ''; this._lastCorner = null;
+    this._v1 = new THREE.Vector3(); this._v2 = new THREE.Vector3(); this._v3 = new THREE.Vector3(); this._q1 = new THREE.Quaternion();
+    this._groundProvider = (x, z, hint, wet) => this.track.getGroundAt(x, z, hint, wet);
+  }
+
+  async boot() {
+    const s = settings.get();
+    this.screens = new UIScreens(this.uiRoot, {
+      onStartRace: (m) => this.startRace(m), onEnterCarSelect: () => this.enterCarSelect(),
+      onSelectCar: (id) => this.selectCar(id), onSelectColor: (hex) => this.selectCarColor(hex),
+      onEnterTrackSelect: () => this.enterTrackSelect(), onSelectTrack: (id) => this.selectTrack(id),
+      onOpenSettings: (o) => this.openSettings(o), onResume: () => this.resumeRace(),
+      onRestart: () => this.startRace(this.currentMode), onQuitToMenu: () => this.enterMenu(),
+      onWatchReplay: () => this.startReplay(), onSettingsChange: (p) => this.applySettingsPatch(p),
+      onUiClick: () => { this.audio.resume(); this.audio.playUiClick(); }, onOrbitDrag: (d) => { this.showroomDrag += d; },
+    });
+    this.screens.showLoading(0.1, '初始化 WebGL 渲染管线...');
+    this.renderer = new GameRenderer(this.canvas, this.scene, this.camera, this.sessionQuality);
+    if (!Q_QUAL && this.renderer.isSoftwareRenderer && this.sessionQuality !== 'low') { this.sessionQuality = 'low'; this.renderer.applyQuality('low'); }
+    this.env = new EnvironmentSystem(this.scene, this.renderer.renderer, (QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize);
+    await this._yield();
+    this.screens.showLoading(0.32, '生成程序化 PBR 材质贴图...');
+    this.textures = createTextures(this.renderer.maxAnisotropy);
+    await this._yield();
+    this.screens.showLoading(0.55, '加载 Ferrari 458 3D 模型...');
+    const lodOnly = this._useLowMat();
+    this.carBaseAsset = await loadCarBaseAsset((p) => this.screens.showLoading(0.55 + p * 0.25, `加载车辆模型 ${Math.round(p * 100)}%...`), { useLod: lodOnly });
+    this.carLodAsset = lodOnly ? this.carBaseAsset : await loadCarBaseAsset(null, { useLod: true });
+    this._setupShowroom();
+    this.particles = new ParticleSystem(this.scene);
+    this.skidmarks = new SkidmarkSystem(this.scene, this.textures.skidTexture);
+    this.hud = new GameHUD(this.uiRoot, null, this._isTouchEnabled());
+    this.hud.setTouchHandlers((name, active) => this.input.setTouch(name, active));
+    this.hud.setTouchSteerMode(this._touchSteer());
+    this.hud.setManualShift(!s.assists?.autoShift);
+    this.hud.setActionHandlers({
+      onCamera: () => { if (this.state === APP.RACING) { const m = this.camCtrl.cycleMode(); settings.update({ camera: m }); this.hud.showCameraToast(CAMERA_MODE_LABELS[m]); } },
+      onReset: () => { if (this.state === APP.RACING) this._resetPlayerToTrack(); },
+      onFullscreen: async () => {
+        try {
+          if (document.fullscreenElement) await document.exitFullscreen();
+          else { const el = document.documentElement; await (el.requestFullscreen?.() || el.webkitRequestFullscreen?.()); await screen.orientation?.lock?.('landscape'); }
+        } catch { /* unsupported */ }
+      },
+      onPause: () => { if (this.state === APP.RACING) this.pauseRace(); else if (this.state === APP.PAUSED) this.resumeRace(); },
+    });
+    if (this._touchSteer() === 'tilt') this.input.setTiltEnabled(true);
+    this.hud.show(false);
+    this.screens.showLoading(0.88, '构建赛道与 AI 赛车线...');
+    await this._yield();
+    await this._loadTrack(this.sessionTrack || s.selectedTrack);
+    this.audio.setVolumes(s.masterVolume, s.sfxVolume);
+    this.camCtrl.setMode(s.camera);
+    const unlock = () => { this.audio.resume(); window.removeEventListener('pointerdown', unlock); window.removeEventListener('keydown', unlock); };
+    window.addEventListener('pointerdown', unlock);
+    window.addEventListener('keydown', unlock);
+    this.screens.showLoading(1.0, '准备就绪');
+    await this._yield();
+    this.loop = new GameLoop((dt) => this._fixedStep(dt), (dt, a, el) => this._render(dt, a, el));
+    this.loop.start();
+    if (DEBUG_MODE) this._initDebugOverlay();
+    if (AUTO_DRIVE) this.startRace(Q_MODE || 'gp', true);
+    else if (Q_SCREEN === 'car') this.enterCarSelect();
+    else if (Q_SCREEN === 'track') this.enterTrackSelect();
+    else this.enterMenu();
+  }
+
+  _yield() { return new Promise((r) => requestAnimationFrame(r)); }
+  _useLowMat() { return !!(this.renderer?.isSoftwareRenderer || this.sessionQuality === 'low'); }
+  _getCarAsset(isHero) { return this._useLowMat() || (!isHero && this.sessionQuality === 'medium') ? (this.carLodAsset || this.carBaseAsset) : this.carBaseAsset; }
+  _isTouchEnabled() { const m = this.sessionTouch ?? settings.get().touchMode ?? 'auto'; return m === 'on' ? true : m === 'off' ? false : !!this.input?.isTouchDevice; }
+  _touchSteer() { return settings.get().touchSteer || 'buttons'; }
+  _timeMode() { return this.sessionTime || (settings.get().timeOfDay !== 'auto' ? settings.get().timeOfDay : this.track?.def.timeOfDay || 'dusk'); }
+  _isRain() { return (this.sessionWeather ?? settings.get().weather) === 'rain'; }
+  _restoreExposure() { if (this._savedExposure !== null && this.renderer) { this.renderer.setExposure(this._savedExposure); this._savedExposure = null; } }
+  _uiSettings() {
+    const s = settings.get();
+    return { ...s, quality: this.sessionQuality, selectedTrack: this.sessionTrack || s.selectedTrack, timeOfDay: this.sessionTime ?? s.timeOfDay, weather: this.sessionWeather ?? s.weather, touchMode: this.sessionTouch ?? s.touchMode ?? 'auto', touchSteer: this._touchSteer(), _isTouch: this._isTouchEnabled() };
+  }
+
+  _setupShowroom() {
+    this.showroomScene.environment = this.env.createShowroomEnv();
+    this.showroomScene.environmentIntensity = 1.35;
+    const floor = new THREE.Mesh(new THREE.CylinderGeometry(3.8, 4.1, 0.22, 64), new THREE.MeshStandardMaterial({ color: 0x1a1e24, roughness: 0.28, metalness: 0.52 }));
+    floor.position.y = -0.11; floor.receiveShadow = true;
+    const ring = new THREE.Mesh(new THREE.RingGeometry(3.65, 3.74, 64), new THREE.MeshBasicMaterial({ color: 0xf24c27, side: THREE.DoubleSide }));
+    ring.rotation.x = -Math.PI / 2; ring.position.y = 0.005;
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshStandardMaterial({ color: 0x0c0f14, roughness: 0.65, metalness: 0.2 }));
+    ground.rotation.x = -Math.PI / 2; ground.position.y = -0.22;
+    const key = new THREE.DirectionalLight(0xfff1dc, 2.8);
+    key.position.set(6, 9, 7); key.castShadow = true; key.shadow.mapSize.set(1024, 1024);
+    Object.assign(key.shadow.camera, { near: 2, far: 26, left: -4.5, right: 4.5, top: 4.5, bottom: -4.5 });
+    key.shadow.bias = -0.0004; key.shadow.normalBias = 0.02;
+    const fill = new THREE.DirectionalLight(0xa3c8f2, 1.35); fill.position.set(-7, 5, 2);
+    const rim = new THREE.DirectionalLight(0xff844f, 1.15); rim.position.set(-2, 4.2, -8);
+    this.showroomTurntable = new THREE.Group();
+    this.showroomScene.add(floor, ring, ground, key, fill, rim, new THREE.HemisphereLight(0xdce7f5, 0x161a22, 0.55), this.showroomTurntable);
+    this._rebuildShowroomCar();
+  }
+
+  _rebuildShowroomCar() {
+    if (this.showroomCar && this.showroomTurntable) this.showroomTurntable.remove(this.showroomCar.root);
+    const s = settings.get(), spec = getCarSpec(s.selectedCar);
+    this.showroomCar = new CarVisual(this._getCarAsset(true), s.carColorOverride || spec.color, { isPlayer: false, isShowroom: true, lowMaterial: this._useLowMat(), accentColor: spec.accentColor, hasWing: spec.id === 'nero_gt3' });
+    this.showroomCar.root.position.set(0, 0.808, 0.28);
+    this.showroomTurntable.add(this.showroomCar.root);
+  }
+  async _loadTrack(trackId) {
+    if (this.track) this.scene.remove(this.track.group);
+    if (this.terrainMesh) this.scene.remove(this.terrainMesh);
+    if (this.scenery) this.scene.remove(this.scenery.group);
+    this.skidmarks?.clear();
+    const preset = QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high, isRain = this._isRain();
+    this.track = buildTrack(getTrackDef(trackId), this.textures, { isRain });
+    this.track.isRain = isRain;
+    this.terrainMesh = buildTerrainMesh(this.track, this.textures);
+    const tm = this._timeMode();
+    this.scenery = buildScenery(this.track, this.textures, preset.sceneryDensity, tm === 'night');
+    this.scene.add(this.track.group, this.terrainMesh, this.scenery.group);
+    this.env.apply(tm, isRain, this.renderer); this.particles.setRain(isRain);
+    this.racingLine = buildRacingLine(this.track);
+    this.hud?.setTrack(this.track);
+    this._spawnCars('gp', true);
+    this._syncDebugGUI();
+  }
+  _spawnCars(mode = 'gp', isDemo = false) {
+    for (const r of this.racers) this.scene.remove(r.visual.root);
+    this.racers = []; this._allPhys = [];
+    if (this.ghostVisual) { this.scene.remove(this.ghostVisual.root); this.ghostVisual = null; }
+    const s = settings.get(), pSpec = getCarSpec(s.selectedCar), isNight = this._timeMode() === 'night', isRain = this._isRain();
+    const lowMaterial = this._useLowMat(), diffMult = AI_DIFFICULTY_MULT[s.aiDifficulty] || 0.96;
+    const isPack = mode === 'gp' || mode === 'elimination', total = isPack ? 6 : 1, pSlot = isPack ? (isDemo ? 0 : 5) : 0;
+    let aiIdx = 0;
+    for (let slot = 0; slot < total; slot++) {
+      const isPlayer = slot === pSlot, aiMeta = isPlayer ? null : AI_DRIVERS[aiIdx++ % AI_DRIVERS.length];
+      const spec = isPlayer ? pSpec : getCarSpec(aiMeta.carId), color = isPlayer ? (s.carColorOverride || pSpec.color) : aiMeta.color;
+      const name = isPlayer ? '玩家' : aiMeta.name, phys = new VehiclePhysics(spec), start = this.track.getStartGridSlot(slot);
+      phys.reset(start.pos, start.tangent); phys.trackHint = start.index;
+      const visual = new CarVisual(this._getCarAsset(isPlayer), color, { isPlayer, lowMaterial, accentColor: spec.accentColor, hasWing: spec.id === 'nero_gt3' });
+      visual.setNightMode(isNight, isRain); visual.syncFromPhysics(phys, 1);
+      this.scene.add(visual.root);
+      const ai = isPlayer ? null : new AIDriver(this.track, this.racingLine, phys, aiMeta.skill, name, diffMult);
+      this.racers.push({ isPlayer, name, color, car: phys, visual, ai });
+      this._allPhys.push(phys);
+    }
+
+    const pEntry = this.racers.find((r) => r.isPlayer);
+    this.playerAutoAI = new AIDriver(this.track, this.racingLine, pEntry.car, 0.98, 'Auto', 1.0);
+    if (mode === 'time_trial' && !isDemo) {
+      this.ghostVisual = new CarVisual(this._getCarAsset(false), '#ffffff', { isGhost: true, lowMaterial });
+      this.ghostVisual.root.visible = false;
+      this.scene.add(this.ghostVisual.root);
+    }
+    this.raceManager = new RaceManager(this.track, mode, this.track.def.laps);
+    this.raceManager.initRacers(this.racers, pSpec.id);
+    if (isDemo) { this.raceManager.phase = 'racing'; this.scenery.setStartLights(0, false); }
+    this._lastCalloutText = '';
+    this.camCtrl.snapToCar(pEntry.car);
+  }
+
+  enterMenu() { this._restoreExposure(); this.state = APP.MENU; this.renderer.setSceneCamera(this.scene, this.camera); this.hud.show(false); this.screens.showMenu(this._uiSettings()); if (!this.racers.length) this._spawnCars('gp', true); this.raceManager.phase = 'racing'; }
+  enterCarSelect() {
+    if (this.state !== APP.CAR_SELECT && this.renderer) { this._savedExposure = this.renderer.renderer.toneMappingExposure; this.renderer.setExposure(1.05); this.renderer.setSpeedFX(0, 0); }
+    this.state = APP.CAR_SELECT; this.hud.show(false); this._rebuildShowroomCar(); this.camCtrl.snapShowroom(this._showroomCenter); this.renderer.setSceneCamera(this.showroomScene, this.camera); this.screens.showCarSelect(this._uiSettings());
+  }
+  selectCar(id) { settings.update({ selectedCar: id, carColorOverride: null }); this._rebuildShowroomCar(); this.screens.showCarSelect(this._uiSettings()); }
+  selectCarColor(hex) { settings.update({ carColorOverride: hex }); this.showroomCar?.setColor(hex); this.screens.showCarSelect(this._uiSettings()); }
+  enterTrackSelect() { this._restoreExposure(); this.state = APP.TRACK_SELECT; this.renderer.setSceneCamera(this.scene, this.camera); this.hud.show(false); this.screens.showTrackSelect(this._uiSettings()); }
+  async selectTrack(id) { this.sessionTrack = null; settings.update({ selectedTrack: id }); this.screens.showLoading(0.4, '正在切换赛道...'); await this._yield(); await this._loadTrack(id); this.screens.showTrackSelect(this._uiSettings()); }
+  openSettings(origin) { this.prevModalOrigin = origin; if (origin === 'pause') this.state = APP.PAUSED; this.screens.showSettings(this._uiSettings(), () => { if (this.prevModalOrigin === 'pause') { this.state = APP.PAUSED; this.screens.showPause(); } else this.enterMenu(); }); }
+
+  applySettingsPatch(patch) {
+    if (patch.timeOfDay !== undefined) this.sessionTime = null;
+    if (patch.weather !== undefined) this.sessionWeather = null;
+    if (patch.touchMode !== undefined) this.sessionTouch = null;
+    settings.update(patch);
+    const s = settings.get();
+    if (patch.quality) {
+      this.sessionQuality = patch.quality;
+      this.renderer.applyQuality(this.sessionQuality);
+      this.env.setShadowSize((QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize);
+      if (!this.renderer.isSoftwareRenderer && this.sessionQuality !== 'low' && this.carBaseAsset === this.carLodAsset) {
+        loadCarBaseAsset(null, { useLod: false }).then((a) => { this.carBaseAsset = a; }).catch(() => {});
+      }
+    }
+    if (patch.camera) this.camCtrl.setMode(s.camera);
+    if (patch.touchMode !== undefined) this.hud?.setTouchEnabled(this._isTouchEnabled());
+    if (patch.touchSteer !== undefined) { const m = this._touchSteer(); this.hud?.setTouchSteerMode(m); this.input.setTiltEnabled(m === 'tilt'); }
+    if (patch.assists?.autoShift !== undefined) this.hud?.setManualShift(!s.assists.autoShift);
+    if (patch.masterVolume !== undefined || patch.sfxVolume !== undefined) this.audio.setVolumes(s.masterVolume, s.sfxVolume);
+    if ((patch.timeOfDay !== undefined || patch.weather !== undefined) && this.track) {
+      const tm = this._timeMode(), isNight = tm === 'night', isRain = this._isRain();
+      this.track.isRain = isRain; this.track.setWetness(isRain); this.scenery.setNightMode(isNight);
+      this.env.apply(tm, isRain, this.renderer); this.particles.setRain(isRain);
+      for (const r of this.racers) { r.visual.setNightMode(isNight, isRain); r.ai?.rebuildProfile(isRain); }
+      this.playerAutoAI?.rebuildProfile(isRain);
+    }
+  }
+
+  startRace(mode = 'gp', skipCountdown = false) {
+    this._restoreExposure(); this.currentMode = mode; this.state = APP.RACING;
+    this.renderer.setSceneCamera(this.scene, this.camera); this.screens.clear(); this.skidmarks.clear();
+    this._spawnCars(mode, false);
+    if (skipCountdown) { this.raceManager.phase = 'racing'; this.scenery.setStartLights(0, false); }
+    this.hud.show(true); this.hud.showCameraToast(CAMERA_MODE_LABELS[this.camCtrl.mode]);
+  }
+  pauseRace() { if (this.state === APP.RACING) { this.state = APP.PAUSED; this.audio.mute(true); this.screens.showPause(); } }
+  resumeRace() { if (this.state === APP.PAUSED) { this.state = APP.RACING; this.audio.mute(false); this.screens.clear(); } }
+  startReplay() {
+    if (!this.raceManager || this.raceManager.replayFrames.length < 5) { this.enterMenu(); return; }
+    this.state = APP.REPLAY; this.raceManager.replayPlaying = true; this.raceManager.replayTime = 0; this.screens.clear(); this.hud.show(true);
+  }
+  _resetPlayerToTrack() {
+    const p = this.racers.find((r) => r.isPlayer);
+    if (!p) return;
+    const smp = this.track.project(p.car.pos, p.car.trackHint).sample;
+    this._v1.copy(smp.pos); this._v1.y += 0.81; p.car.reset(this._v1, smp.tangent); p.car.trackHint = smp.index;
+  }
+
+  _computeSlipstream(idx) {
+    const me = this.racers[idx];
+    if (!me || me.car.telemetry.speedAbs < 18 || this.raceManager?.racers[idx]?.eliminated) return 0;
+    const fwd = this._v1.set(0, 0, -1).applyQuaternion(me.car.quat), right = this._v2.set(1, 0, 0).applyQuaternion(me.car.quat);
+    let best = 0;
+    for (let j = 0; j < this.racers.length; j++) {
+      if (j === idx || this.raceManager?.racers[j]?.eliminated) continue;
+      this._v3.subVectors(this.racers[j].car.pos, me.car.pos);
+      const ahead = this._v3.dot(fwd), lat = Math.abs(this._v3.dot(right));
+      if (ahead >= 3 && ahead <= 28 && lat < 2.4) {
+        const f = THREE.MathUtils.clamp((1 - Math.abs(ahead - 12) / 16) * (1 - lat / 2.4), 0, 1);
+        if (f > best) best = f;
+      }
+    }
+    return best;
+  }
+
+  _fixedStep(dt) {
+    if (this.state === APP.PAUSED || this.state === APP.CAR_SELECT || this.state === APP.LOADING) return;
+    if (this.state === APP.REPLAY) {
+      this.raceManager.replayTime += dt;
+      if (this.raceManager.replayTime >= this.raceManager.replayFrames[this.raceManager.replayFrames.length - 1].t) this.raceManager.replayTime = 0;
+      return;
+    }
+
+    const s = settings.get(), isDemo = this.state === APP.MENU || this.state === APP.TRACK_SELECT;
+    const isRacing = this.state === APP.RACING, isCount = isRacing && this.raceManager.phase === 'countdown', isFin = isRacing && this.raceManager.phase === 'finished';
+    const rawIn = this.input.update();
+    if (isRacing && rawIn.pause) { this.pauseRace(); return; }
+    if (isRacing && rawIn.camera) { const m = this.camCtrl.cycleMode(); settings.update({ camera: m }); this.hud.showCameraToast(CAMERA_MODE_LABELS[m]); }
+    if (isRacing && rawIn.reset) this._resetPlayerToTrack();
+
+    const pProg = this.raceManager.getPlayerRacer().progress, wet = this._isRain() ? 1 : 0;
+    for (let i = 0; i < this.racers.length; i++) {
+      const r = this.racers[i], rmR = this.raceManager.racers[i];
+      let carInput, assists = s.assists;
+      if (rmR?.eliminated) { assists = AI_ASSISTS; carInput = ELIM_IN; }
+      else if (r.isPlayer && isRacing && !AUTO_DRIVE && !isFin) carInput = isCount ? HOLD_IN : rawIn;
+      else {
+        assists = AI_ASSISTS;
+        if (isCount) carInput = HOLD_IN;
+        else {
+          const rb = isDemo ? 0 : THREE.MathUtils.clamp((pProg - (rmR?.progress || 0)) / 800, -0.03, 0.03);
+          carInput = (r.isPlayer ? this.playerAutoAI : r.ai).computeInput(dt, this._allPhys, rb);
+          if (r.isPlayer && AUTO_DRIVE && rawIn.boost) carInput.boost = true;
+        }
+      }
+      if (carInput !== HOLD_IN && carInput !== ELIM_IN) carInput.slipstreamFactor = this._computeSlipstream(i);
+
+      const prevGear = r.car.gear;
+      r.car.step(dt, carInput, this._groundProvider, assists, wet, () => {
+        const sp = this.track.project(r.car.pos, r.car.trackHint).sample;
+        this._v1.copy(sp.pos); this._v1.y += 0.81; r.car.reset(this._v1, sp.tangent);
+      });
+      if (r.isPlayer && isRacing && r.car.gear !== prevGear && r.car.gear > 0) {
+        this.audio.playGearShift(r.car.gear > prevGear);
+        if (this._isTouchEnabled()) try { navigator.vibrate?.(10); } catch {}
+      }
+      if (r.isPlayer && isRacing && r.car.telemetry.wallHit > 0.12) { this.audio.playImpact(r.car.telemetry.wallHit); this.particles.emitSparks(r.car.pos, 6); }
+    }
+
+    for (const h of resolveCarCollisions(this._allPhys)) {
+      if (isRacing && h.intensity > 0.1 && (this.racers[h.i].isPlayer || this.racers[h.j].isPlayer)) this.audio.playImpact(h.intensity);
+      this.particles.emitSparks(h.point, 5);
+    }
+
+    if (!isDemo && this.state === APP.RACING) {
+      const prevPhase = this.raceManager.phase;
+      this.raceManager.update(dt, rawIn.throttle, this.scenery, this.audio);
+      if (prevPhase === 'racing' && this.raceManager.phase === 'finished') { this.state = APP.RESULTS; this.hud.show(false); this.screens.showResults(this.raceManager); }
+    }
+    this.input.consumeTransient();
+  }
+
+  _render(dt, alpha, elapsed) {
+    if (this.state === APP.CAR_SELECT) {
+      if (this.showroomTurntable) this.showroomTurntable.rotation.y += dt * 0.2;
+      this.camCtrl.updateShowroom(dt, this._showroomCenter, this.showroomDrag);
+      this.showroomDrag = 0; this.renderer.render(); return;
+    }
+    const pR = this.racers.find((r) => r.isPlayer);
+    if (!pR) { this.renderer.render(); return; }
+
+    if (this.state === APP.REPLAY) {
+      const frames = this.raceManager.replayFrames, frame = frames[Math.min(frames.length - 1, Math.floor(this.raceManager.replayTime * 30))];
+      if (frame) {
+        for (let i = 0; i < this.racers.length; i++) { const c = frame.cars[i]; if (c) this.racers[i].visual.setTransform(this._v1.set(c[0], c[1], c[2]), this._q1.set(c[3], c[4], c[5], c[6])); }
+        const pc = frame.cars[this.racers.indexOf(pR)];
+        if (pc) this.camCtrl.updateTV(dt, this._v1.set(pc[0], pc[1], pc[2]), this.track.tvCameras);
+      }
+      if (this.input.update().pause) { this.state = APP.RESULTS; this.hud.show(false); this.screens.showResults(this.raceManager); }
+      this.renderer.render(); return;
+    }
+
+    for (let i = 0; i < this.racers.length; i++) {
+      const r = this.racers[i];
+      r.visual.syncFromPhysics(r.car, alpha);
+      for (let wi = 0; wi < 4; wi++) {
+        const w = r.car.wheels[wi];
+        if (w.grounded && r.car.telemetry.speedAbs > 3.5) {
+          this.skidmarks.addWheelMark(`${i}_${wi}`, w.contactPoint, w.contactNormal, w.slip, w.surface);
+          if (((w.slip > 1.05 && r.car.telemetry.speedAbs > 7.5) || (w.surface === 'grass' && r.car.telemetry.speedAbs > 9)) && Math.random() < 0.25) this.particles.emitSmoke(w.contactPoint, r.car.vel, w.surface === 'grass', w.slip);
+        }
+      }
+      if (r.car.telemetry.boosting && this.particles.emitNitroTrail) {
+        this._v1.set(0, 0, -1).applyQuaternion(r.car.quat);
+        this._v2.copy(r.car.pos).addScaledVector(this._v1, -2.25); this._v2.y -= 0.12;
+        this.particles.emitNitroTrail(this._v2, r.car.vel);
+      }
+    }
+    this.skidmarks.flush();
+    if (this.ghostVisual && this.currentMode === 'time_trial' && this.raceManager.phase === 'racing') {
+      const g = this.raceManager.sampleGhost(this.raceManager.getPlayerRacer().currentLapTime);
+      this.ghostVisual.root.visible = !!g;
+      if (g) this.ghostVisual.setTransform(this._v1.set(g.pos[0], g.pos[1], g.pos[2]), this._q1.set(g.quat[0], g.quat[1], g.quat[2], g.quat[3]));
+    }
+    const isDemo = this.state === APP.MENU || this.state === APP.TRACK_SELECT;
+    if (isDemo || this.state === APP.RESULTS) { this.camCtrl.updateTV(dt, pR.visual.root.position, this.track.tvCameras); this.renderer.setSpeedFX(0, 0); }
+    else { this.camCtrl.updateRace(dt, elapsed, pR.car, this.input.state.lookBack); this.renderer.setSpeedFX(pR.car.telemetry.speedAbs, pR.car.telemetry.boosting ? 1 : 0); }
+    this.env.followTarget(pR.visual.root.position);
+    this.env.update?.(dt, elapsed); this.scenery.update(elapsed); this.particles.update(dt, this.camera.position);
+    if (this.state === APP.RACING) {
+      this.audio.updateCar(pR.car.telemetry, pR.car.wheels[2].surface || 'asphalt', dt);
+      let near = null, bestD2 = 3600;
+      for (const r of this.racers) { if (!r.isPlayer) { const d2 = r.car.pos.distanceToSquared(pR.car.pos); if (d2 < bestD2) { bestD2 = d2; near = r; } } }
+      if (near) { this._v1.subVectors(near.car.pos, pR.car.pos); this.audio.updateNearestAI(this._v1, near.car.rpm, near.car.telemetry.speedAbs); }
+      else this.audio.updateNearestAI(null, 0, 0);
+    } else if (isDemo) { this.audio.updateCar({ rpm: 900, throttle: 0, speed: 0, maxSlip: 0 }, 'asphalt', dt); this.audio.updateNearestAI(null, 0, 0); }
+    if (this.state === APP.RACING && this.hud) {
+      const pProj = pR.car.lastValidProj;
+      this._lastCorner = pProj && this.track.getUpcomingCorner ? this.track.getUpcomingCorner(pProj.s, pR.car.telemetry.speedAbs) : null;
+      this.hud.update({ racer: this.raceManager.getPlayerRacer(), racers: this.raceManager.racers, raceManager: this.raceManager, units: settings.get().units, cameraLabel: CAMERA_MODE_LABELS[this.camCtrl.mode], upcomingCorner: this._lastCorner, isReplay: false });
+    }
+    this.renderer.render();
+    if (DEBUG_MODE) {
+      this.debugStats?.update();
+      if ((this._debugTick += dt) > 0.25 && this.debugInfoEl) {
+        this._debugTick = 0; const info = this.renderer.getInfo(), p = pR.car;
+        this.debugInfoEl.textContent = `FPS ${Math.round(this.loop.fps)} | ${this.loop.frameMs.toFixed(1)}ms | Calls ${info.calls} | Tris ${(info.triangles / 1000).toFixed(1)}k | ${(p.telemetry.speedAbs * 3.6).toFixed(0)}km/h G${p.gear}`;
+      }
+    }
+  }
+
+  async _initDebugOverlay() {
+    const [{ default: Stats }, { default: GUI }] = await Promise.all([import('stats.js'), import('lil-gui')]);
+    this.debugStats = new Stats(); Object.assign(this.debugStats.dom.style, { top: 'auto', bottom: '10px', left: '50%', transform: 'translateX(-120px)' });
+    document.body.appendChild(this.debugStats.dom);
+    this.debugInfoEl = document.createElement('div'); this.debugInfoEl.className = 'debug-info'; document.body.appendChild(this.debugInfoEl);
+    this.gui = new GUI({ title: 'Physics Debug' }); this.gui.close(); this._syncDebugGUI();
+  }
+  _syncDebugGUI() {
+    const p = this.gui && this.racers.find((r) => r.isPlayer)?.car.params;
+    if (!p) return;
+    for (const c of [...this.gui.controllers]) c.destroy();
+    for (const [k, a, b, st] of [['kFront', 30000, 110000, 1000], ['kRear', 30000, 110000, 1000], ['gripMult', 0.7, 1.5, 0.02], ['claMult', 0, 4, 0.1]]) this.gui.add(p, k, a, b, st);
+  }
+  getDebugState() {
+    const pR = this.racers.find((r) => r.isPlayer), pTel = pR?.car.telemetry;
+    return {
+      state: this.state, mode: this.currentMode, quality: this.sessionQuality, touchEnabled: this._isTouchEnabled(),
+      isSoftwareRenderer: !!this.renderer?.isSoftwareRenderer, gpuRenderer: this.renderer?.gpuRenderer || 'unknown',
+      fps: Math.round(this.loop?.fps || 0), frameMs: +(this.loop?.frameMs || 0).toFixed(2),
+      info: this.renderer?.getInfo() || null, track: this.track?.def?.id || null,
+      timeOfDay: this._timeMode(), weather: this._isRain() ? 'rain' : 'clear', phase: this.raceManager?.phase || null,
+      ers: +(pTel?.ers ?? 0).toFixed(3), boosting: !!pTel?.boosting, score: Math.round(this.raceManager?.score || 0),
+      elimTimer: Number.isFinite(this.raceManager?.elimTimer) ? +this.raceManager.elimTimer.toFixed(2) : null, corner: this._lastCorner,
+      cars: this.racers.map((r) => ({ name: r.name, isPlayer: r.isPlayer, kmh: +(r.car.telemetry.speedAbs * 3.6).toFixed(1), gear: r.car.gear, rpm: Math.round(r.car.rpm), ers: +(r.car.telemetry.ers ?? 0).toFixed(2), boosting: !!r.car.telemetry.boosting, lateral: +(r.car.lastValidProj?.lateral || 0).toFixed(2), pos: r.car.pos.toArray().map((n) => +n.toFixed(2)) })),
+    };
+  }
+}
+
+const game = new ApexGame();
+game.boot().catch((err) => console.error('[APEX Boot Error]', err));
+window.__apex = game;
