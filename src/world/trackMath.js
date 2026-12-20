@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 const DEG2RAD = Math.PI / 180, WORLD_UP = new THREE.Vector3(0, 1, 0);
-export const SURFACE_MU = { asphalt: 1.0, curb: 0.92, runoff: 0.85, grass: 0.55 };
+export const SURFACE_MU = { asphalt: 1.0, curb: 0.92, runoff: 0.85, grass: 0.72 };
 
 function hash2(ix, iz) {
   let n = ix * 374761393 + iz * 668265263;

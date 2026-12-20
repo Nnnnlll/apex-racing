@@ -6,7 +6,7 @@ export class InputManager {
   constructor() {
     this.keys = new Set();
     this.edgePressed = new Set();
-    this.touch = { left: false, right: false, steerValue: null, throttle: 0, brake: 0, handbrake: false, boost: false };
+    this.touch = { steerValue: null, throttle: 0, brake: 0, handbrake: false, boost: false };
     this.tiltEnabled = false;
     this.tiltSteer = 0;
     this.gamepadIndex = null;
@@ -25,7 +25,7 @@ export class InputManager {
     this._onBlur = () => {
       this.keys.clear();
       this.edgePressed.clear();
-      Object.assign(this.touch, { left: false, right: false, steerValue: null, throttle: 0, brake: 0, handbrake: false, boost: false });
+      Object.assign(this.touch, { steerValue: null, throttle: 0, brake: 0, handbrake: false, boost: false });
       this.tiltSteer = 0;
     };
     this._onDeviceOrientation = this._onDeviceOrientation.bind(this);
@@ -77,7 +77,7 @@ export class InputManager {
       this.touch.steerValue = active == null ? null : Math.max(-1, Math.min(1, Number(active) || 0));
     } else if (name === 'throttle' || name === 'brake') {
       this.touch[name] = typeof active === 'number' ? Math.max(0, Math.min(1, active)) : active ? 1 : 0;
-    } else if (name === 'left' || name === 'right' || name === 'handbrake' || name === 'boost') {
+    } else if (name === 'handbrake' || name === 'boost') {
       this.touch[name] = !!active;
     } else if (active && EDGE_MAP[name]) {
       this.edgePressed.add(EDGE_MAP[name]);
@@ -104,12 +104,11 @@ export class InputManager {
     const kBrk = k.has('KeyS') || k.has('ArrowDown') ? 1 : 0;
     const tThr = this.touch.throttle || 0, tBrk = this.touch.brake || 0;
     let throttle = Math.max(kThr, tThr), brake = Math.max(kBrk, tBrk);
-    let isAnalogThrottle = tThr > kThr && tThr > 0, isAnalogBrake = tBrk > kBrk && tBrk > 0;
+    let isAnalogThrottle = tThr > kThr && tThr > 0 && tThr < 1, isAnalogBrake = tBrk > kBrk && tBrk > 0 && tBrk < 1;
     let steer = 0, isKeyboardSteer = true;
     const kL = k.has('KeyA') || k.has('ArrowLeft'), kR = k.has('KeyD') || k.has('ArrowRight');
     if (kL || kR) steer = (kL ? 1 : 0) - (kR ? 1 : 0);
     else if (this.touch.steerValue !== null) { steer = this.touch.steerValue; isKeyboardSteer = false; }
-    else if (this.touch.left || this.touch.right) steer = (this.touch.left ? 1 : 0) - (this.touch.right ? 1 : 0);
     else if (this.tiltEnabled && Math.abs(this.tiltSteer) > 0.01) { steer = this.tiltSteer; isKeyboardSteer = false; }
 
     let handbrake = k.has('Space') || this.touch.handbrake;

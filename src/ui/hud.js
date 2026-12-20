@@ -32,6 +32,8 @@ export class GameHUD {
     this._onTouch = this._toastTimer = null;
     this._actions = {};
     this._touchCleanup = [];
+    this._touchScale = 1;
+    this._returnRaf = 0;
     this._lastCameraLabel = '';
     this._gTrail = [];
     this._c = {};
@@ -112,11 +114,13 @@ export class GameHUD {
       <div class="hud-cam-toast" id="hud-cam-toast"></div>
       <div class="touch-controls" id="touch-controls">
         <div class="touch-left-group">
-          <div class="touch-steer-pad" id="touch-steer-pad" role="group" aria-label="转向控制">
-            <button type="button" class="touch-btn touch-steer-half touch-steer-left" id="touch-left" aria-label="左转"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg></button>
-            <div class="touch-steer-divider"></div>
-            <button type="button" class="touch-btn touch-steer-half touch-steer-right" id="touch-right" aria-label="右转"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 5.5L16 12l-6.5 6.5"/></svg></button>
-            <div class="touch-steer-track"><div class="touch-steer-thumb" id="touch-steer-thumb"></div></div>
+          <div class="touch-steer-pad" id="touch-steer-pad" role="slider" aria-label="滑动转向" aria-valuemin="-100" aria-valuemax="100" aria-valuenow="0">
+            <div class="touch-steer-hint" aria-hidden="true"><span>滑动转向</span></div>
+            <div class="touch-steer-track">
+              <div class="touch-steer-center-mark"></div>
+              <div class="touch-steer-fill" id="touch-steer-fill"></div>
+              <div class="touch-steer-thumb" id="touch-steer-thumb"></div>
+            </div>
           </div>
           <div class="touch-tilt-badge" id="touch-tilt-badge">陀螺仪转向</div>
         </div>
@@ -161,52 +165,205 @@ export class GameHUD {
 
   _bindTouchControls() {
     const wrap = this.root.querySelector('#touch-controls');
-    const onCtx = (e) => e.preventDefault();
+    const prevent = (e) => e.preventDefault();
     const listen = (el, ev, fn, opt) => { el.addEventListener(ev, fn, opt); this._touchCleanup.push(() => el.removeEventListener(ev, fn)); };
 
     if (wrap) {
-      const pad = wrap.querySelector('#touch-steer-pad'), btnL = wrap.querySelector('#touch-left'), btnR = wrap.querySelector('#touch-right'), thumb = wrap.querySelector('#touch-steer-thumb');
-      let steerPid = null;
-      const setVis = (v) => {
-        btnL?.classList.toggle('is-pressed', v !== null && v > 0.06);
-        btnR?.classList.toggle('is-pressed', v !== null && v < -0.06);
-        if (thumb) { thumb.style.left = `${v === null ? 50 : clamp(50 - v * 42, 8, 92)}%`; thumb.classList.toggle('is-active', v !== null && Math.abs(v) > 0.04); }
+      for (const ev of ['contextmenu', 'selectstart', 'gesturestart', 'gesturechange']) listen(wrap, ev, prevent, { passive: false });
+
+      const pad = wrap.querySelector('#touch-steer-pad');
+      const thumb = wrap.querySelector('#touch-steer-thumb');
+      const fill = wrap.querySelector('#touch-steer-fill');
+      const rightTouchOwners = new Map();
+      let steerTouchId = null, steerAnchorX = 0, steerVal = 0, lastTouchTs = 0, mouseSteer = false;
+
+      const getMaxTravel = () => clamp(72 * (this._touchScale || 1), 62, 88);
+      const findTouch = (list, id) => {
+        if (!list) return null;
+        for (let i = 0; i < list.length; i++) if (list[i].identifier === id) return list[i];
+        return null;
       };
-      const evalS = (e) => {
-        if (e.clientX === 0 && e.clientY === 0) return e.target?.closest?.('#touch-left') ? 1 : e.target?.closest?.('#touch-right') ? -1 : 0;
-        const r = pad.getBoundingClientRect();
-        if (r.width <= 0) return 0;
-        const u = clamp((0.5 - (e.clientX - r.left) / r.width) / 0.44, -1, 1);
-        return Math.abs(u) < 0.06 ? 0 : Math.sign(u) * ((Math.abs(u) - 0.06) / 0.94);
+      const cancelReturn = () => { if (this._returnRaf) { cancelAnimationFrame(this._returnRaf); this._returnRaf = 0; } };
+      const setSteerVisual = (v, dragging) => {
+        const pct = clamp(50 - v * 42, 8, 92);
+        if (thumb) { thumb.style.left = `${pct}%`; thumb.classList.toggle('is-active', Math.abs(v) > 0.015); }
+        if (fill) {
+          const span = Math.min(42, Math.abs(v) * 42);
+          fill.style.left = v > 0 ? `${50 - span}%` : '50%';
+          fill.style.width = span > 0.2 ? `${span}%` : '0%';
+        }
+        pad?.classList.toggle('is-dragging', !!dragging);
+        pad?.setAttribute('aria-valuenow', String(Math.round(-v * 100)));
       };
-      const onDown = (e) => { e.preventDefault(); e.stopPropagation(); steerPid = e.pointerId; try { pad.setPointerCapture?.(e.pointerId); } catch {} const v = evalS(e); setVis(v); this._haptic(8); this._onTouch?.('steer', v); };
-      const onMove = (e) => { if (steerPid !== null && e.pointerId === steerPid) { e.preventDefault(); const v = evalS(e); setVis(v); this._onTouch?.('steer', v); } };
-      const onUp = (e) => { if (steerPid !== null && (!e || typeof e.pointerId !== 'number' || e.pointerId === steerPid)) { steerPid = null; setVis(null); this._onTouch?.('steer', null); } };
-      for (const [el, ev, fn, o] of [[pad, 'pointerdown', onDown, { passive: false }], [pad, 'pointermove', onMove, { passive: false }], [pad, 'pointerup', onUp, { passive: false }], [pad, 'pointercancel', onUp, { passive: false }], [pad, 'lostpointercapture', onUp], [pad, 'contextmenu', onCtx], [window, 'pointerup', onUp], [window, 'pointercancel', onUp], [window, 'blur', onUp]]) listen(el, ev, fn, o);
+      const startSmoothReturn = () => {
+        cancelReturn();
+        if (Math.abs(steerVal) < 0.008) { steerVal = 0; setSteerVisual(0, false); this._onTouch?.('steer', null); return; }
+        let lastTs = performance.now();
+        const step = (now) => {
+          const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+          lastTs = now;
+          steerVal *= Math.exp(-18 * dt);
+          if (Math.abs(steerVal) < 0.008) {
+            steerVal = 0; this._returnRaf = 0;
+            setSteerVisual(0, false); this._onTouch?.('steer', null);
+          } else {
+            setSteerVisual(steerVal, false); this._onTouch?.('steer', steerVal);
+            this._returnRaf = requestAnimationFrame(step);
+          }
+        };
+        this._returnRaf = requestAnimationFrame(step);
+      };
+      const applySteerX = (x) => {
+        const maxT = getMaxTravel();
+        const dx = x - steerAnchorX;
+        if (dx > maxT) steerAnchorX = x - maxT;
+        else if (dx < -maxT) steerAnchorX = x + maxT;
+        steerVal = clamp((steerAnchorX - x) / maxT, -1, 1);
+        setSteerVisual(steerVal, true);
+        this._onTouch?.('steer', steerVal);
+      };
+
+      const onSteerStart = (e) => {
+        e.preventDefault(); e.stopPropagation(); lastTouchTs = Date.now();
+        if (steerTouchId !== null) return;
+        const list = e.changedTouches;
+        for (let i = 0; i < list.length; i++) {
+          const t = list[i];
+          if (rightTouchOwners.has(t.identifier)) continue;
+          steerTouchId = t.identifier;
+          steerAnchorX = t.clientX;
+          cancelReturn();
+          steerVal = 0;
+          setSteerVisual(0, true);
+          this._haptic(8);
+          this._onTouch?.('steer', 0);
+          break;
+        }
+      };
+      const onSteerMove = (e) => {
+        if (steerTouchId === null) return;
+        const t = findTouch(e.changedTouches, steerTouchId) || findTouch(e.touches, steerTouchId);
+        if (!t) return;
+        e.preventDefault();
+        applySteerX(t.clientX);
+      };
+      const onSteerEnd = (e) => {
+        if (steerTouchId === null || !findTouch(e.changedTouches, steerTouchId)) return;
+        if (e.currentTarget === pad) e.preventDefault();
+        steerTouchId = null;
+        startSmoothReturn();
+      };
+      for (const [el, ev, fn, o] of [
+        [pad, 'touchstart', onSteerStart, { passive: false }],
+        [pad, 'touchmove', onSteerMove, { passive: false }],
+        [pad, 'touchend', onSteerEnd, { passive: false }],
+        [pad, 'touchcancel', onSteerEnd, { passive: false }],
+        [window, 'touchmove', onSteerMove, { passive: false }],
+        [window, 'touchend', onSteerEnd, { passive: false }],
+        [window, 'touchcancel', onSteerEnd, { passive: false }],
+      ]) listen(el, ev, fn, o);
+
+      // Mouse-only fallback for desktop ?touch=1 preview
+      const onMouseSteerDown = (e) => {
+        if (Date.now() - lastTouchTs <= 500 || e.button !== 0) return;
+        e.preventDefault(); e.stopPropagation();
+        mouseSteer = true; steerAnchorX = e.clientX; cancelReturn(); steerVal = 0;
+        setSteerVisual(0, true); this._onTouch?.('steer', 0);
+      };
+      const onMouseSteerMove = (e) => { if (mouseSteer) { e.preventDefault(); applySteerX(e.clientX); } };
+      const onMouseSteerUp = () => { if (mouseSteer) { mouseSteer = false; startSmoothReturn(); } };
+      listen(pad, 'mousedown', onMouseSteerDown);
+      listen(window, 'mousemove', onMouseSteerMove);
+      listen(window, 'mouseup', onMouseSteerUp);
+
+      const resetAll = () => {
+        if (steerTouchId !== null || mouseSteer) { steerTouchId = null; mouseSteer = false; cancelReturn(); steerVal = 0; setSteerVisual(0, false); this._onTouch?.('steer', null); }
+        for (const releaseAll of [...rightTouchOwners.values()]) releaseAll();
+        rightTouchOwners.clear();
+      };
+      listen(window, 'blur', resetAll);
 
       wrap.querySelectorAll('[data-touch]').forEach((btn) => {
-        const name = btn.dataset.touch, isPedal = name === 'throttle' || name === 'brake', ids = new Map();
-        const evalP = (e) => {
-          if (!isPedal || (e.clientX === 0 && e.clientY === 0)) return 1;
-          const r = btn.getBoundingClientRect();
-          if (r.height <= 0) return 1;
-          return clamp(0.18 + 0.82 * clamp((r.bottom - e.clientY) / r.height, 0, 1), 0.18, 1);
-        };
+        const name = btn.dataset.touch, ids = new Set();
+        let mouseDown = false;
         const sync = () => {
-          let val = 0; for (const v of ids.values()) if (v > val) val = v;
-          btn.classList.toggle('is-pressed', val > 0);
-          this._onTouch?.(name, val);
+          const active = ids.size > 0 || mouseDown;
+          btn.classList.toggle('is-pressed', active);
+          this._onTouch?.(name, active ? 1 : 0);
         };
-        const down = (e) => { e.preventDefault(); e.stopPropagation(); try { btn.setPointerCapture?.(e.pointerId); } catch {} if (!ids.size) this._haptic(name === 'boost' ? 14 : 10); ids.set(e.pointerId, evalP(e)); sync(); };
-        const move = (e) => { if (!isPedal || !ids.has(e.pointerId)) return; e.preventDefault(); ids.set(e.pointerId, evalP(e)); sync(); };
-        const up = (e) => { if (e && typeof e.pointerId === 'number') { if (!ids.delete(e.pointerId)) return; } else ids.clear(); sync(); };
-        for (const [el, ev, fn, o] of [[btn, 'pointerdown', down, { passive: false }], [btn, 'pointermove', move, { passive: false }], [btn, 'pointerup', up, { passive: false }], [btn, 'pointercancel', up, { passive: false }], [btn, 'lostpointercapture', up], [btn, 'contextmenu', onCtx], [window, 'blur', up]]) listen(el, ev, fn, o);
+        const releaseId = (id) => { if (ids.delete(id)) { rightTouchOwners.delete(id); sync(); } };
+        const clearBtn = () => { ids.clear(); mouseDown = false; sync(); };
+
+        const onStart = (e) => {
+          e.preventDefault(); e.stopPropagation(); lastTouchTs = Date.now();
+          let added = false;
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            const t = e.changedTouches[i];
+            if (t.identifier === steerTouchId || rightTouchOwners.has(t.identifier)) continue;
+            if (!ids.size && !mouseDown) this._haptic(name === 'boost' ? 14 : 10);
+            ids.add(t.identifier); rightTouchOwners.set(t.identifier, clearBtn); added = true;
+          }
+          if (added) sync();
+        };
+        const onEnd = (e) => {
+          let hit = false;
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            if (ids.has(e.changedTouches[i].identifier)) { releaseId(e.changedTouches[i].identifier); hit = true; }
+          }
+          if (hit && e.currentTarget === btn) e.preventDefault();
+        };
+        for (const [el, ev, fn, o] of [
+          [btn, 'touchstart', onStart, { passive: false }],
+          [btn, 'touchmove', prevent, { passive: false }],
+          [btn, 'touchend', onEnd, { passive: false }],
+          [btn, 'touchcancel', onEnd, { passive: false }],
+          [window, 'touchend', onEnd, { passive: false }],
+          [window, 'touchcancel', onEnd, { passive: false }],
+        ]) listen(el, ev, fn, o);
+
+        const onMDown = (e) => {
+          if (Date.now() - lastTouchTs <= 500 || e.button !== 0) return;
+          e.preventDefault(); e.stopPropagation(); mouseDown = true; sync();
+        };
+        const onMUp = () => { if (mouseDown) { mouseDown = false; sync(); } };
+        listen(btn, 'mousedown', onMDown);
+        listen(window, 'mouseup', onMUp);
       });
 
       wrap.querySelectorAll('[data-touch-edge]').forEach((btn) => {
-        const down = (e) => { e.preventDefault(); e.stopPropagation(); btn.classList.add('is-pressed'); this._haptic(12); this._onTouch?.(btn.dataset.touchEdge, true); };
-        const up = () => btn.classList.remove('is-pressed');
-        for (const [ev, fn, o] of [['pointerdown', down, { passive: false }], ['pointerup', up], ['pointercancel', up], ['contextmenu', onCtx]]) listen(btn, ev, fn, o);
+        const edgeName = btn.dataset.touchEdge, ids = new Set();
+        const clearEdge = () => { ids.clear(); btn.classList.remove('is-pressed'); };
+        const onStart = (e) => {
+          e.preventDefault(); e.stopPropagation(); lastTouchTs = Date.now();
+          let triggered = false;
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            const t = e.changedTouches[i];
+            if (t.identifier === steerTouchId || rightTouchOwners.has(t.identifier)) continue;
+            if (!ids.size) { this._haptic(12); triggered = true; }
+            ids.add(t.identifier); rightTouchOwners.set(t.identifier, clearEdge);
+          }
+          if (triggered) { btn.classList.add('is-pressed'); this._onTouch?.(edgeName, true); }
+        };
+        const onEnd = (e) => {
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            const id = e.changedTouches[i].identifier;
+            if (ids.delete(id)) rightTouchOwners.delete(id);
+          }
+          if (!ids.size) btn.classList.remove('is-pressed');
+        };
+        for (const [el, ev, fn, o] of [
+          [btn, 'touchstart', onStart, { passive: false }],
+          [btn, 'touchmove', prevent, { passive: false }],
+          [btn, 'touchend', onEnd, { passive: false }],
+          [btn, 'touchcancel', onEnd, { passive: false }],
+          [window, 'touchend', onEnd, { passive: false }],
+          [window, 'touchcancel', onEnd, { passive: false }],
+        ]) listen(el, ev, fn, o);
+        listen(btn, 'mousedown', (e) => {
+          if (Date.now() - lastTouchTs <= 500 || e.button !== 0) return;
+          e.preventDefault(); e.stopPropagation(); btn.classList.add('is-pressed'); this._onTouch?.(edgeName, true);
+        });
+        listen(window, 'mouseup', () => btn.classList.remove('is-pressed'));
       });
     }
 
@@ -214,6 +371,19 @@ export class GameHUD {
     this.root.querySelectorAll('#hud-quick-bar [data-action]').forEach((btn) => {
       listen(btn, 'click', (e) => { e.preventDefault(); e.stopPropagation(); this._haptic(10); this._actions[actMap[btn.dataset.action]]?.(); });
     });
+  }
+
+  setTouchLayout(layout = {}) {
+    const offsetY = clamp(Number(layout.offsetY ?? 24), 0, 80);
+    const insetX = clamp(Number(layout.insetX ?? 28), 8, 80);
+    const scale = clamp(Number(layout.scale ?? 1.0), 0.8, 1.3);
+    this._touchScale = scale;
+    const wrap = this.root.querySelector('#touch-controls');
+    if (wrap) {
+      wrap.style.setProperty('--tc-bottom', `${Math.round(offsetY)}px`);
+      wrap.style.setProperty('--tc-inset', `${Math.round(insetX)}px`);
+      wrap.style.setProperty('--tc-scale', scale.toFixed(2));
+    }
   }
 
   setTouchHandlers(fn) { this._onTouch = typeof fn === 'function' ? fn : null; }
@@ -418,5 +588,5 @@ export class GameHUD {
     }
   }
 
-  dispose() { clearTimeout(this._toastTimer); for (const fn of this._touchCleanup) fn(); this._touchCleanup = []; this._onTouch = null; this.root?.remove(); }
+  dispose() { clearTimeout(this._toastTimer); if (this._returnRaf) { cancelAnimationFrame(this._returnRaf); this._returnRaf = 0; } for (const fn of this._touchCleanup) fn(); this._touchCleanup = []; this._onTouch = null; this.root?.remove(); }
 }

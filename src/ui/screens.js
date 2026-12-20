@@ -1,6 +1,6 @@
 import { CAR_SPECS } from '../vehicle/carSpecs.js';
 import { TRACK_DEFS } from '../world/trackDefs.js';
-import { QUALITY_PRESETS } from '../core/settings.js';
+import { QUALITY_PRESETS, DEFAULT_TOUCH_LAYOUT } from '../core/settings.js';
 import { formatTime } from '../game/raceManager.js';
 import { createTrackData } from '../world/trackMath.js';
 
@@ -225,21 +225,52 @@ export class UIScreens {
     }
   }
 
-  showPause() {
+  _layoutControlsHtml(layout) {
+    const l = { ...DEFAULT_TOUCH_LAYOUT, ...(layout || {}) };
+    const pct = Math.round(l.scale * 100);
+    return `<div class="touch-layout-box">
+      <div class="layout-head"><span class="layout-title">按键布局调节</span><button type="button" id="btn-layout-reset" class="btn btn-sm btn-ghost">恢复默认</button></div>
+      <div class="layout-slider-row"><span>整体上移高度 (<span id="val-layout-y">${l.offsetY}px</span>)</span><input id="slider-layout-y" class="slider" type="range" min="0" max="80" step="2" value="${l.offsetY}" /></div>
+      <div class="layout-slider-row"><span>左右内缩距离 (<span id="val-layout-x">${l.insetX}px</span>)</span><input id="slider-layout-x" class="slider" type="range" min="8" max="80" step="2" value="${l.insetX}" /></div>
+      <div class="layout-slider-row"><span>按键大小缩放 (<span id="val-layout-scale">${pct}%</span>)</span><input id="slider-layout-scale" class="slider" type="range" min="80" max="130" step="5" value="${pct}" /></div>
+    </div>`;
+  }
+
+  _bindLayoutControls() {
+    const sy = this.root.querySelector('#slider-layout-y'), vy = this.root.querySelector('#val-layout-y');
+    const sx = this.root.querySelector('#slider-layout-x'), vx = this.root.querySelector('#val-layout-x');
+    const ss = this.root.querySelector('#slider-layout-scale'), vs = this.root.querySelector('#val-layout-scale');
+    const sync = () => {
+      const offsetY = parseInt(sy.value, 10), insetX = parseInt(sx.value, 10), pct = parseInt(ss.value, 10);
+      vy.textContent = `${offsetY}px`; vx.textContent = `${insetX}px`; vs.textContent = `${pct}%`;
+      this.cb.onSettingsChange({ touchLayout: { offsetY, insetX, scale: pct / 100 } });
+    };
+    sy.oninput = sx.oninput = ss.oninput = sync;
+    this._on('#btn-layout-reset', () => {
+      sy.value = DEFAULT_TOUCH_LAYOUT.offsetY; sx.value = DEFAULT_TOUCH_LAYOUT.insetX; ss.value = Math.round(DEFAULT_TOUCH_LAYOUT.scale * 100);
+      sync();
+    });
+  }
+
+  showPause(s) {
     this._cleanupShowroomDrag();
     this._currentScreen = 'pause';
-    this.root.innerHTML = `<div class="screen-overlay modal-backdrop"><div class="panel modal-panel pause-panel">
+    this.root.innerHTML = `<div class="screen-overlay modal-backdrop pause-backdrop"><div class="panel modal-panel pause-panel">
       <h2 class="panel-title">游戏暂停</h2>
-      <div class="pause-actions">
-        <button id="btn-pause-resume" class="btn btn-primary">继续比赛</button>
-        <button id="btn-pause-restart" class="btn">重新开始</button>
-        <button id="btn-pause-settings" class="btn">系统设置</button>
-        <button id="btn-pause-quit" class="btn btn-ghost">返回主菜单</button>
+      <div class="pause-grid">
+        <div class="pause-actions">
+          <button id="btn-pause-resume" class="btn btn-primary">继续比赛</button>
+          <button id="btn-pause-restart" class="btn">重新开始</button>
+          <button id="btn-pause-settings" class="btn">系统设置</button>
+          <button id="btn-pause-quit" class="btn btn-ghost">返回主菜单</button>
+        </div>
+        ${this._layoutControlsHtml(s?.touchLayout)}
       </div></div></div>`;
     this._on('#btn-pause-resume', () => this.cb.onResume());
     this._on('#btn-pause-restart', () => this.cb.onRestart());
     this._on('#btn-pause-settings', () => this.cb.onOpenSettings('pause'));
     this._on('#btn-pause-quit', () => this.cb.onQuitToMenu());
+    this._bindLayoutControls();
   }
 
   showSettings(s, onClose) {
@@ -253,7 +284,7 @@ export class UIScreens {
       ['时段覆盖', 'set-time', TIMES, s.timeOfDay, 'stime', 'timeOfDay'],
       ['天气效果', 'set-weather', WEATHER, s.weather, 'sweather', 'weather'],
       ['触控模式', 'set-touch-mode', [['auto', '自动'], ['on', '开启'], ['off', '关闭']], s.touchMode || 'auto', 'touch', 'touchMode'],
-      ['触控转向', 'set-touch-steer', [['buttons', '触控按键'], ['tilt', '陀螺仪']], s.touchSteer || 'buttons', 'tsteer', 'touchSteer'],
+      ['触控转向', 'set-touch-steer', [['buttons', '滑动转向'], ['tilt', '陀螺仪']], s.touchSteer || 'buttons', 'tsteer', 'touchSteer'],
     ];
     this.root.innerHTML = `<div class="screen-overlay modal-backdrop"><div class="panel modal-panel settings-panel">
       <div class="panel-header"><h2 class="panel-title">系统设置</h2><button id="btn-settings-close" class="btn btn-primary btn-sm">完成</button></div>
@@ -261,6 +292,7 @@ export class UIScreens {
         ${rows.map(([lbl, id, items, cur, pfx]) => `<div class="setting-row"><span>${lbl}</span>${segHtml(id, items, cur, pfx)}</div>`).join('')}
         <div class="setting-row"><span>主音量 (<span id="val-master">${Math.round(s.masterVolume * 100)}%</span>)</span><input id="slider-master" class="slider" type="range" min="0" max="1" step="0.01" value="${s.masterVolume}" /></div>
         <div class="setting-row"><span>音效音量 (<span id="val-sfx">${Math.round(s.sfxVolume * 100)}%</span>)</span><input id="slider-sfx" class="slider" type="range" min="0" max="1" step="0.01" value="${s.sfxVolume}" /></div>
+        ${this._layoutControlsHtml(s.touchLayout)}
         <div class="setting-section-title">驾驶辅助</div>
         <div class="assists-grid">${[['abs', 'ABS 防抱死'], ['tcs', 'TCS 牵引力'], ['esc', 'ESC 稳定'], ['autoShift', '自动变速箱'], ['steerAssist', '转向辅助']]
           .map(([k, l]) => `<label class="toggle-row"><span>${l}</span><input id="chk-${k}" type="checkbox" ${a[k] ? 'checked' : ''} data-assist="${k}" /></label>`).join('')}</div>
@@ -281,6 +313,7 @@ export class UIScreens {
       const el = this.root.querySelector(id);
       el.oninput = () => { const v = parseFloat(el.value); this.root.querySelector(lbl).textContent = `${Math.round(v * 100)}%`; this.cb.onSettingsChange({ [key]: v }); };
     }
+    this._bindLayoutControls();
     this.root.querySelectorAll('[data-assist]').forEach((c) => { c.onchange = () => this.cb.onSettingsChange({ assists: { [c.dataset.assist]: c.checked } }); });
   }
 

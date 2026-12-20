@@ -2,11 +2,21 @@ const STORAGE_KEY = 'apex_racing_settings_v1';
 
 export const AI_DIFFICULTY_MULT = { rookie: 0.84, pro: 0.96, ace: 1.04 };
 
+export const DEFAULT_TOUCH_LAYOUT = { offsetY: 24, insetX: 28, scale: 1.0 };
+
+const clamp = (v, lo, hi) => (Number.isFinite(v) ? (v < lo ? lo : v > hi ? hi : v) : lo);
+const clampLayout = (l = {}) => ({
+  offsetY: Math.round(clamp(Number(l.offsetY ?? DEFAULT_TOUCH_LAYOUT.offsetY), 0, 80)),
+  insetX: Math.round(clamp(Number(l.insetX ?? DEFAULT_TOUCH_LAYOUT.insetX), 8, 80)),
+  scale: Math.round(clamp(Number(l.scale ?? DEFAULT_TOUCH_LAYOUT.scale), 0.8, 1.3) * 100) / 100,
+});
+
 export const DEFAULT_SETTINGS = {
   quality: 'high',
   aiDifficulty: 'pro',
   touchMode: 'auto',
   touchSteer: 'buttons',
+  touchLayout: { ...DEFAULT_TOUCH_LAYOUT },
   assists: { abs: true, tcs: true, esc: true, autoShift: true, steerAssist: true },
   camera: 'chase',
   units: 'kmh',
@@ -35,6 +45,7 @@ class SettingsStore {
         this.data = {
           ...clone(DEFAULT_SETTINGS),
           ...parsed,
+          touchLayout: clampLayout({ ...DEFAULT_TOUCH_LAYOUT, ...(parsed.touchLayout || {}) }),
           assists: { ...DEFAULT_SETTINGS.assists, ...(parsed.assists || {}) },
         };
       }
@@ -56,13 +67,10 @@ class SettingsStore {
   }
 
   update(patch) {
-    if (patch.assists) {
-      this.data.assists = { ...this.data.assists, ...patch.assists };
-      const { assists, ...rest } = patch;
-      Object.assign(this.data, rest);
-    } else {
-      Object.assign(this.data, patch);
-    }
+    const { assists, touchLayout, ...rest } = patch;
+    Object.assign(this.data, rest);
+    if (assists) this.data.assists = { ...this.data.assists, ...assists };
+    if (touchLayout) this.data.touchLayout = clampLayout({ ...this.data.touchLayout, ...touchLayout });
     this.save();
     for (const cb of this.listeners) cb(this.data, patch);
   }

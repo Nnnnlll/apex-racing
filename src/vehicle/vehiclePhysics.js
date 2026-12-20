@@ -9,8 +9,8 @@ export const SUSP_REST = 0.32, SUSP_MAX_COMP = 0.22, MOUNT_Y = -0.19;
 const TORQUE_CURVE = [[1000, 300], [3000, 430], [4500, 500], [6000, 540], [7500, 520], [8500, 470], [9000, 400]];
 const GEAR_RATIOS = [3.08, 2.19, 1.63, 1.29, 1.03, 0.84, 0.69];
 const REVERSE_RATIO = 2.9, FINAL_DRIVE = 4.44, DRIVE_EFFICIENCY = 0.9;
-const IDLE_RPM = 900, REDLINE_RPM = 9000, MAX_STEER_RAD = 32 * DEG2RAD;
-const WHEEL_INERTIA = 1.2, BASE_TIRE_MU = 1.12, MF_B = 1.85, MF_C = 1.45, MF_E = 0.45;
+const IDLE_RPM = 900, REDLINE_RPM = 9000, MAX_STEER_RAD = 32 * DEG2RAD, HUMAN_MAX_STEER_RAD = 38 * DEG2RAD;
+const WHEEL_INERTIA = 1.2, BASE_TIRE_MU = 1.18, MF_B = 1.85, MF_C = 1.45, MF_E = 0.45;
 
 const lerp = (a, b, t) => a + (b - a) * t;
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -30,7 +30,14 @@ function sampleTorqueCurve(rpm) {
 
 function magicFormula(s) {
   const bs = MF_B * s;
-  return Math.sin(MF_C * Math.atan(bs - MF_E * (bs - Math.atan(bs))));
+  const raw = Math.sin(MF_C * Math.atan(bs - MF_E * (bs - Math.atan(bs))));
+  // Keep progressive grip floor past peak (up to ~45 deg drift) instead of cliff-dropping to ice
+  if (s > 1.0) {
+    const decay = clamp((s - 1.0) / 4.5, 0, 1);
+    const floor = 0.88 - 0.14 * decay * decay;
+    return Math.max(raw, floor);
+  }
+  return raw;
 }
 
 export class VehiclePhysics {
@@ -42,7 +49,7 @@ export class VehiclePhysics {
       kARBFront: 18000, kARBRear: 14000, brakeFront: 4200, brakeRear: 2400,
       lsdStiffness: 300, lsdMaxTorque: 800,
       gripMult: spec.grip, claMult: spec.ClA, cdaMult: spec.CdA,
-      peakKappa: 0.10, peakAlpha: 0.14, rollResist: 0.015,
+      peakKappa: 0.13, peakAlpha: 0.16, rollResist: 0.015,
     };
     this.setSpec(spec);
 
@@ -199,8 +206,8 @@ export class VehiclePhysics {
     }
 
     // Drift, ERS / Nitro boost, backfire & brakeHeat
-    const bodySlip = vFwd > 3.0 ? Math.atan2(vRight, Math.max(Math.abs(vFwd), 2.5)) : 0;
-    const driftAngle = vFwd > 3.0 ? Math.atan2(vRight, vFwd) / DEG2RAD : 0;
+    const bodySlip = vAbs > 3.0 && vFwd > -1.0 ? Math.atan2(vRight, Math.max(vFwd, 0.8)) : 0;
+    const driftAngle = vAbs > 3.0 && vFwd > -1.0 ? Math.atan2(vRight, Math.max(vFwd, 0.5)) / DEG2RAD : 0;
     const isDrifting = Math.abs(driftAngle) > 7 && vAbs > 12;
     const boosting = !!(input.boost && this.ers > 0.02 && throttleIn > 0.15 && !lockFirstGear);
     if (boosting) {
@@ -220,7 +227,8 @@ export class VehiclePhysics {
 
     // Non-linear speed-sensitive steering + progressive turn-in / cubic precision + drift countersteer assist
     const rawS = clamp(input.steer || 0, -1, 1);
-    const speedSens = isAI ? lerp(1.0, 0.22, clamp(vAbs / 70, 0, 1)) : 0.22 + 0.78 / (1 + Math.pow(vAbs / 24, 1.55));
+    const maxSteerRad = isAI ? MAX_STEER_RAD : HUMAN_MAX_STEER_RAD;
+    const speedSens = isAI ? lerp(1.0, 0.22, clamp(vAbs / 70, 0, 1)) : 0.36 + 0.64 / (1 + Math.pow(vAbs / 34, 1.45));
     if (isAI) {
       this.steerNormalized += clamp(rawS * speedSens - this.steerNormalized, -8.0 * dt, 8.0 * dt);
     } else if (input.isKeyboardSteer !== false) {
@@ -240,12 +248,12 @@ export class VehiclePhysics {
       const nl = Math.sign(rawS) * (0.28 * a + 0.72 * a * a * a);
       this.steerNormalized = lerp(this.steerNormalized, nl * speedSens, 1 - Math.exp(-13.5 * dt));
     }
-    let steerRad = this.steerNormalized * MAX_STEER_RAD;
+    let steerRad = this.steerNormalized * maxSteerRad;
     if (useSteerAssist && vFwd > 4.0) {
       const driftBlend = clamp((Math.abs(bodySlip) - 0.15) / 0.22, 0, 1);
       steerRad -= clamp(bodySlip * lerp(0.27, 0.42, driftBlend), -0.34, 0.34);
     }
-    this.steerAngle = clamp(steerRad, -MAX_STEER_RAD, MAX_STEER_RAD);
+    this.steerAngle = clamp(steerRad, -maxSteerRad, maxSteerRad);
 
     this.wheels[0].kSpring = this.wheels[1].kSpring = this.params.kFront;
     this.wheels[2].kSpring = this.wheels[3].kSpring = this.params.kRear;
@@ -339,8 +347,8 @@ export class VehiclePhysics {
     let tcsActive = false, absActive = false, escActive = false, effectiveThrottle = throttleIn;
     if (useTCS && !shifting && this.gear !== 0) {
       const maxRK = Math.max(rl.kappa, rr.kappa);
-      const tMult = maxRK > 0.085 ? ((tcsActive = true), clamp(1.0 - (maxRK - 0.085) * 4.2, 0.25, 1.0)) : 1.0;
-      this._tcsMult = lerp(this._tcsMult, tMult, clamp(dt * (tMult < this._tcsMult ? 35 : 12), 0, 1));
+      const tMult = maxRK > 0.08 ? ((tcsActive = true), clamp(1.0 - (maxRK - 0.08) * 3.8, 0.32, 1.0)) : 1.0;
+      this._tcsMult = lerp(this._tcsMult, tMult, clamp(dt * (tMult < this._tcsMult ? 32 : 14), 0, 1));
       effectiveThrottle *= this._tcsMult;
     } else this._tcsMult = 1.0;
 
@@ -402,9 +410,15 @@ export class VehiclePhysics {
       w.slip = s; if (s > maxSlip) maxSlip = s;
 
       let fx = 0, fy = 0;
-      if (s > 1e-4) { const fMag = w.mu * w.fz * magicFormula(s); fx = fMag * (sK / s); fy = -fMag * (sA / s); }
+      if (s > 1e-4) {
+        const axleGrip = w.isFront ? 1.0 : 1.07;
+        const fMag = w.mu * axleGrip * w.fz * magicFormula(s);
+        const lowTraction = w.kappa > 0 && vAbs < 24 ? 1 + 0.18 * (1 - clamp(vAbs / 24, 0, 1)) : 1.0;
+        fx = fMag * (sK / s) * lowTraction;
+        fy = -fMag * (sA / s);
+      }
       if (vAbs < 3.0) fy = lerp(-vLat * this.mass * 2.0, fy, clamp(vAbs / 3.0, 0, 1));
-      if (Math.abs(vLong) > 0.15) fx -= this.params.rollResist * (w.surface === 'grass' ? 4.0 : 1.0) * w.fz * Math.sign(vLong);
+      if (Math.abs(vLong) > 0.15) fx -= this.params.rollResist * (w.surface === 'grass' ? 2.2 : 1.0) * w.fz * Math.sign(vLong);
       w.fx = fx; w.fy = fy;
 
       this._tmpA.copy(this._wheelFwd).multiplyScalar(fx).addScaledVector(this._wheelRight, fy);
@@ -425,12 +439,18 @@ export class VehiclePhysics {
       w.omega = clamp(newOmega, -420, 420); w.spinAngle += w.omega * dt;
     }
 
-    // Chassis rotational damping + anti-flip restoring stabilizer + progressive drift yaw damping
+    // Chassis rotational damping + anti-flip restoring stabilizer + progressive anti-spin yaw damping
     this._torqueLocal.copy(this._torqueWorld).applyQuaternion(this._tmpQuat.copy(this.quat).invert());
-    const yawDamp = 80 + (useSteerAssist && vFwd > 8.0 && Math.abs(bodySlip) > 0.16 ? clamp((Math.abs(bodySlip) - 0.16) / 0.28, 0, 1) * 1400 : 0);
+    const absSlip = Math.abs(bodySlip);
+    const driftDamp = vAbs > 5.0 && absSlip > 0.10 ? clamp((absSlip - 0.10) / 0.35, 0, 1) * (useSteerAssist ? 2100 : 1200) : 0;
+    const yawDamp = 460 + driftDamp;
     const rollSin = this._right.y, pitchSin = this._fwd.y;
     this._torqueLocal.x -= this.angVel.x * 240;
     this._torqueLocal.y -= this.angVel.y * yawDamp;
+    // Soft progressive self-centering torque above ~16 deg slip (aligns nose back toward velocity vector)
+    if (vAbs > 5.0 && vFwd > -1.0 && absSlip > 0.28) {
+      this._torqueLocal.y -= Math.sign(bodySlip) * clamp((absSlip - 0.28) / 0.45, 0, 1) * (useSteerAssist ? 3600 : 1800);
+    }
     this._torqueLocal.z += kerbImpulseRoll * 0.5 - this.angVel.z * 260;
     if (Math.abs(rollSin) > 0.22) this._torqueLocal.z -= Math.sign(rollSin) * (Math.abs(rollSin) - 0.22) * 48000;
     if (Math.abs(pitchSin) > 0.24) this._torqueLocal.x -= Math.sign(pitchSin) * (Math.abs(pitchSin) - 0.24) * 42000;
@@ -443,7 +463,7 @@ export class VehiclePhysics {
     const wx = this.angVel.x, wy = this.angVel.y, wz = this.angVel.z;
     const ix = this.inertia.x, iy = this.inertia.y, iz = this.inertia.z;
     this.angVel.x = clamp(wx + (this._torqueLocal.x - (wy * iz * wz - wz * iy * wy)) * this.invInertia.x * dt, -2.0, 2.0);
-    this.angVel.y = wy + (this._torqueLocal.y - (wz * ix * wx - wx * iz * wz)) * this.invInertia.y * dt;
+    this.angVel.y = clamp(wy + (this._torqueLocal.y - (wz * ix * wx - wx * iz * wz)) * this.invInertia.y * dt, -2.8, 2.8);
     this.angVel.z = clamp(wz + (this._torqueLocal.z - (wx * iy * wy - wy * ix * wx)) * this.invInertia.z * dt, -2.0, 2.0);
 
     const qx = this.quat.x, qy = this.quat.y, qz = this.quat.z, qw = this.quat.w;

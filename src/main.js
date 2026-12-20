@@ -91,6 +91,7 @@ class ApexGame {
     this.particles = new ParticleSystem(this.scene);
     this.skidmarks = new SkidmarkSystem(this.scene, this.textures.skidTexture);
     this.hud = new GameHUD(this.uiRoot, null, this._isTouchEnabled());
+    this.hud.setTouchLayout(s.touchLayout);
     this.hud.setTouchHandlers((name, active) => this.input.setTouch(name, active));
     this.hud.setTouchSteerMode(this._touchSteer());
     this.hud.setManualShift(!s.assists?.autoShift);
@@ -228,7 +229,7 @@ class ApexGame {
   selectCarColor(hex) { settings.update({ carColorOverride: hex }); this.showroomCar?.setColor(hex); this.screens.showCarSelect(this._uiSettings()); }
   enterTrackSelect() { this._restoreExposure(); this.state = APP.TRACK_SELECT; this.renderer.setSceneCamera(this.scene, this.camera); this.hud.show(false); this.screens.showTrackSelect(this._uiSettings()); }
   async selectTrack(id) { this.sessionTrack = null; settings.update({ selectedTrack: id }); this.screens.showLoading(0.4, '正在切换赛道...'); await this._yield(); await this._loadTrack(id); this.screens.showTrackSelect(this._uiSettings()); }
-  openSettings(origin) { this.prevModalOrigin = origin; if (origin === 'pause') this.state = APP.PAUSED; this.screens.showSettings(this._uiSettings(), () => { if (this.prevModalOrigin === 'pause') { this.state = APP.PAUSED; this.screens.showPause(); } else this.enterMenu(); }); }
+  openSettings(origin) { this.prevModalOrigin = origin; if (origin === 'pause') this.state = APP.PAUSED; this.screens.showSettings(this._uiSettings(), () => { if (this.prevModalOrigin === 'pause') { this.state = APP.PAUSED; this.screens.showPause(this._uiSettings()); } else this.enterMenu(); }); }
 
   applySettingsPatch(patch) {
     if (patch.timeOfDay !== undefined) this.sessionTime = null;
@@ -247,6 +248,7 @@ class ApexGame {
     if (patch.camera) this.camCtrl.setMode(s.camera);
     if (patch.touchMode !== undefined) this.hud?.setTouchEnabled(this._isTouchEnabled());
     if (patch.touchSteer !== undefined) { const m = this._touchSteer(); this.hud?.setTouchSteerMode(m); this.input.setTiltEnabled(m === 'tilt'); }
+    if (patch.touchLayout !== undefined) this.hud?.setTouchLayout(s.touchLayout);
     if (patch.assists?.autoShift !== undefined) this.hud?.setManualShift(!s.assists.autoShift);
     if (patch.masterVolume !== undefined || patch.sfxVolume !== undefined) this.audio.setVolumes(s.masterVolume, s.sfxVolume);
     if ((patch.timeOfDay !== undefined || patch.weather !== undefined) && this.track) {
@@ -265,7 +267,7 @@ class ApexGame {
     if (skipCountdown) { this.raceManager.phase = 'racing'; this.scenery.setStartLights(0, false); }
     this.hud.show(true); this.hud.showCameraToast(CAMERA_MODE_LABELS[this.camCtrl.mode]);
   }
-  pauseRace() { if (this.state === APP.RACING) { this.state = APP.PAUSED; this.audio.mute(true); this.screens.showPause(); } }
+  pauseRace() { if (this.state === APP.RACING) { this.state = APP.PAUSED; this.audio.mute(true); this.screens.showPause(this._uiSettings()); } }
   resumeRace() { if (this.state === APP.PAUSED) { this.state = APP.RACING; this.audio.mute(false); this.screens.clear(); } }
   startReplay() {
     if (!this.raceManager || this.raceManager.replayFrames.length < 5) { this.enterMenu(); return; }
@@ -315,7 +317,7 @@ class ApexGame {
       const r = this.racers[i], rmR = this.raceManager.racers[i];
       let carInput, assists = s.assists;
       if (rmR?.eliminated) { assists = AI_ASSISTS; carInput = ELIM_IN; }
-      else if (r.isPlayer && isRacing && !AUTO_DRIVE && !isFin) carInput = isCount ? HOLD_IN : rawIn;
+      else if (r.isPlayer && isRacing && !AUTO_DRIVE && !isFin) carInput = isCount ? HOLD_IN : (rawIn.boost && !rawIn.brake && r.car.ers > 0.02 ? { ...rawIn, throttle: 1, isAnalogThrottle: false } : rawIn);
       else {
         assists = AI_ASSISTS;
         if (isCount) carInput = HOLD_IN;
