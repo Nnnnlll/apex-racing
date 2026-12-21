@@ -334,6 +334,7 @@ class ApexGame {
         const sp = this.track.project(r.car.pos, r.car.trackHint).sample;
         this._v1.copy(sp.pos); this._v1.y += 0.81; r.car.reset(this._v1, sp.tangent);
       });
+      if (r.isPlayer && isRacing && !AUTO_DRIVE && !isCount && !isFin && !r.car.telemetry.boosting) r.car.ers = Math.min(1, r.car.ers + 0.08 * dt);
       if (r.isPlayer && isRacing && r.car.gear !== prevGear && r.car.gear > 0) {
         this.audio.playGearShift(r.car.gear > prevGear);
         if (this._isTouchEnabled()) try { navigator.vibrate?.(10); } catch {}

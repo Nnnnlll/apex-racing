@@ -90,7 +90,7 @@ export class UIScreens {
         <nav class="menu-nav" aria-label="主菜单">
           <button id="btn-mode-gp" class="menu-btn menu-btn-primary"><span class="menu-btn-title">大奖赛</span><span class="menu-btn-desc">6 车同场发车 · ${track.laps} 圈竞速</span></button>
           <div class="menu-sub-modes">
-            <button id="btn-mode-elim" class="menu-btn menu-btn-elim"><span class="menu-btn-title">淘汰赛</span><span class="menu-btn-desc">每25秒淘汰末位</span></button>
+            <button id="btn-mode-elim" class="menu-btn menu-btn-elim"><span class="menu-btn-title">淘汰赛</span><span class="menu-btn-desc">每30秒淘汰末位</span></button>
             <button id="btn-mode-tt" class="menu-btn"><span class="menu-btn-title">计时赛</span><span class="menu-btn-desc">圈速与幽灵车</span></button>
             <button id="btn-mode-free" class="menu-btn"><span class="menu-btn-title">自由驾驶</span><span class="menu-btn-desc">无限磨练走线</span></button>
           </div>

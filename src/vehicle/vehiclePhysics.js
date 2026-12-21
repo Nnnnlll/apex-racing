@@ -64,7 +64,7 @@ export class VehiclePhysics {
     this.steerNormalized = 0; this.steerAngle = 0; this.upsideDownTimer = 0;
     this.trackHint = -1; this.lastValidProj = null; this._tcsMult = 1.0; this._justReset = true;
     this._thrEnv = 0; this._brkEnv = 0; this._steerHold = 0; this._prevSteerSign = 0;
-    this.ers = 0.60; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false;
+    this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false;
 
     const defs = [
       ['fl', -FRONT_HALF_TRACK, FRONT_Z, true, true], ['fr', FRONT_HALF_TRACK, FRONT_Z, true, false],
@@ -84,7 +84,7 @@ export class VehiclePhysics {
       throttle: 0, brake: 0, steer: 0, gLong: 0, gLat: 0,
       absActive: false, tcsActive: false, escActive: false, revLimiter: false, shifting: false,
       maxSlip: 0, onGrass: false, onCurb: false, wallHit: 0, wheels: this.wheels,
-      ers: 0.60, boosting: false, slipstream: 0, driftAngle: 0, isDrifting: false, backfire: 0, brakeHeat: 0,
+      ers: 1.0, boosting: false, slipstream: 0, driftAngle: 0, isDrifting: false, backfire: 0, brakeHeat: 0,
     };
 
     // Zero-GC scratch vectors
@@ -125,10 +125,10 @@ export class VehiclePhysics {
     this.steerNormalized = 0; this.steerAngle = 0; this.upsideDownTimer = 0;
     this.revLimiter = false; this.trackHint = -1; this._tcsMult = 1.0; this._justReset = true;
     this._thrEnv = 0; this._brkEnv = 0; this._steerHold = 0; this._prevSteerSign = 0;
-    this.ers = 0.60; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false;
+    this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false;
 
     const t = this.telemetry;
-    t.ers = 0.60; t.boosting = false; t.slipstream = 0;
+    t.ers = 1.0; t.boosting = false; t.slipstream = 0;
     t.driftAngle = 0; t.isDrifting = false; t.backfire = 0; t.brakeHeat = 0;
     for (const w of this.wheels) {
       w.omega = 0; w.compression = 0.06; w.prevCompression = 0.06; w.fz = this.mass * GRAVITY * 0.25;
@@ -214,9 +214,9 @@ export class VehiclePhysics {
       if (!this._wasBoosting) this._backfire = 1.0;
       this.ers = Math.max(0, this.ers - 0.26 * dt);
     } else {
-      let regen = 0.018 + 0.14 * slipstream;
-      if (isDrifting) regen += 0.16;
-      if (brakeIn > 0.3 && vAbs > 12) regen += 0.09;
+      let regen = 0.02 + 0.26 * slipstream;
+      if (isDrifting) regen += 0.30;
+      if (brakeIn > 0.3 && vAbs > 12) regen += 0.18;
       this.ers = Math.min(1, this.ers + regen * dt);
     }
     this._wasBoosting = boosting;
@@ -332,7 +332,7 @@ export class VehiclePhysics {
     const wheelRpm = Math.abs((rl.omega + rr.omega) * 0.5 * totalRatio) * (60 / (Math.PI * 2));
     let engineRpm = Math.max(IDLE_RPM, wheelRpm);
     if (!lockFirstGear && (this.gear === 1 || this.gear === -1) && wheelRpm < 1500) engineRpm = Math.max(wheelRpm, 1500 + throttleIn * 3000);
-    const effRedline = boosting ? REDLINE_RPM + 600 : REDLINE_RPM;
+    const effRedline = boosting ? REDLINE_RPM + 900 : REDLINE_RPM;
     this.rpm = lerp(this.rpm, clamp(engineRpm, IDLE_RPM, effRedline + 150), clamp(dt * 28, 0, 1));
     this.revLimiter = this.rpm >= effRedline - 20;
 
@@ -356,7 +356,7 @@ export class VehiclePhysics {
     if (useESC && vFwd > 8.0) {
       const expYaw = (vFwd * Math.tan(this.steerAngle)) / WHEELBASE, actYaw = this.angVel.y;
       if (Math.abs(actYaw) > Math.abs(expYaw) * 1.4 + 0.22 && Math.sign(actYaw) === Math.sign(expYaw || actYaw)) {
-        escActive = true; effectiveThrottle *= 0.45;
+        escActive = true; effectiveThrottle *= 0.70;
         escOuterFrontBrake = 1600 * clamp(Math.abs(actYaw - expYaw) * 1.5, 0.2, 1.0);
       }
     }
@@ -366,7 +366,7 @@ export class VehiclePhysics {
     if (!lockFirstGear && !shifting && this.gear !== 0 && !this.revLimiter) {
       const maxEngT = sampleTorqueCurve(Math.min(this.rpm, REDLINE_RPM)) * (this.spec.torqueScale ?? 1.0);
       driveTorqueTotal = (maxEngT * effectiveThrottle + (effectiveThrottle < 0.05 ? -45 * (this.rpm / REDLINE_RPM) : 0)) * totalRatio * DRIVE_EFFICIENCY;
-      if (boosting && driveTorqueTotal > 0) driveTorqueTotal *= 1.26;
+      if (boosting && driveTorqueTotal > 0) driveTorqueTotal *= isAI ? 1.26 : 1.48;
     }
 
     const lsdT = clamp(this.params.lsdStiffness * (rl.omega - rr.omega), -this.params.lsdMaxTorque, this.params.lsdMaxTorque);
@@ -418,7 +418,7 @@ export class VehiclePhysics {
         fy = -fMag * (sA / s);
       }
       if (vAbs < 3.0) fy = lerp(-vLat * this.mass * 2.0, fy, clamp(vAbs / 3.0, 0, 1));
-      if (Math.abs(vLong) > 0.15) fx -= this.params.rollResist * (w.surface === 'grass' ? 2.2 : 1.0) * w.fz * Math.sign(vLong);
+      if (Math.abs(vLong) > 0.15) fx -= this.params.rollResist * (w.surface === 'grass' ? 1.6 : 1.0) * w.fz * Math.sign(vLong);
       w.fx = fx; w.fy = fy;
 
       this._tmpA.copy(this._wheelFwd).multiplyScalar(fx).addScaledVector(this._wheelRight, fy);
@@ -484,10 +484,10 @@ export class VehiclePhysics {
         const vn = (this.vel.x * right.x + this.vel.z * right.z) * sign;
         if (vn > 0) {
           wallHitIntensity = clamp(vn / 18, 0.08, 1.0);
-          const tang = proj.sample.tangent, vt = (this.vel.x * tang.x + this.vel.z * tang.z) * 0.85, newVn = -vn * 0.3;
+          const tang = proj.sample.tangent, vt = (this.vel.x * tang.x + this.vel.z * tang.z) * 0.94, newVn = -vn * 0.18;
           this.vel.x = right.x * sign * newVn + tang.x * vt;
           this.vel.z = right.z * sign * newVn + tang.z * vt;
-          this.angVel.x *= 0.25; this.angVel.y *= 0.6; this.angVel.z *= 0.25;
+          this.angVel.x *= 0.25; this.angVel.y *= 0.45; this.angVel.z *= 0.25;
         }
       }
     }
@@ -537,7 +537,7 @@ export function resolveCarCollisions(cars) {
           if (vn < 0) {
             const jImp = (-1.2 * vn) / invSum;
             a.vel.addScaledVector(_diff, -jImp * a.invMass); b.vel.addScaledVector(_diff, jImp * b.invMass);
-            a.angVel.x *= 0.25; a.angVel.z *= 0.25; b.angVel.x *= 0.25; b.angVel.z *= 0.25;
+            a.angVel.x *= 0.25; a.angVel.y *= 0.65; a.angVel.z *= 0.25; b.angVel.x *= 0.25; b.angVel.y *= 0.65; b.angVel.z *= 0.25;
             hits.push({ i, j, intensity: clamp(-vn / 14, 0.05, 1.0), point: _cA[ca].clone().lerp(_cB[cb], 0.5) });
           }
         }

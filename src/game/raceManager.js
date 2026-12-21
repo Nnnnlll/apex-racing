@@ -22,7 +22,7 @@ export class RaceManager {
     this.phase = this.mode === 'free' ? 'racing' : 'countdown';
     this.countdownTimer = 0; this.goDelay = 0.75 + Math.random() * 1.15;
     this.litLights = 0; this.goFlashTimer = 0; this.falseStart = false;
-    this.raceTime = 0; this.elimTimer = 25.0;
+    this.raceTime = 0; this.elimTimer = 30.0;
     this.score = 0; this.combo = 1; this.comboTimer = 0; this.callout = null;
     this.results = []; this.wrongWayTimer = 0; this.showWrongWay = false; this.bestLapBannerTimer = 0;
     this.recordAccum = 0; this.currentLapGhost = []; this.replayFrames = [];
@@ -67,7 +67,7 @@ export class RaceManager {
 
   _awardBonus(pts, label, accent, audio, bump = true) {
     if (pts > 0) this.score += Math.round(pts * this.combo);
-    if (bump) { this.combo = Math.min(5, this.combo + 1); this.comboTimer = 5.5; }
+    if (bump) { this.combo = Math.min(5, this.combo + 1); this.comboTimer = 8.0; }
     this._triggerCallout(label, accent, 2.0, audio, accent);
   }
 
@@ -81,14 +81,14 @@ export class RaceManager {
       this.countdownTimer += dt;
       const newLit = Math.min(5, Math.floor(this.countdownTimer * 1.15) + 1);
       if (newLit !== this.litLights && this.countdownTimer < 5 / 1.15) { this.litLights = newLit; audio?.playCountdownBeep?.(false); }
-      if (playerThrottle > 0.92 && this.litLights >= 1 && this.litLights <= 5) this.falseStart = true;
+      if (playerThrottle > 0.99 && this.litLights >= 1 && this.litLights <= 5) this.falseStart = true;
       if (this.countdownTimer >= 5 / 1.15 + this.goDelay) {
         this.phase = 'racing'; this.litLights = 0; this.goFlashTimer = 1.6;
         audio?.playCountdownBeep?.(true); scenery?.setStartLights?.(0, true);
         for (const r of this.racers) { r.lapStartTime = 0; r.sectorStart = 0; }
         const p = this.getPlayerRacer();
-        if (p && !this.falseStart && ((playerThrottle >= 0.35 && playerThrottle <= 0.85) || ((p.car?.rpm || 0) >= 4500 && (p.car?.rpm || 0) <= 7200))) {
-          if (p.car) p.car.ers = Math.min(1, (p.car.ers || 0) + 0.25);
+        if (p && !this.falseStart && ((playerThrottle >= 0.15 && playerThrottle <= 0.98) || ((p.car?.rpm || 0) >= 3000 && (p.car?.rpm || 0) <= 8200))) {
+          if (p.car) p.car.ers = Math.min(1, (p.car.ers || 0) + 0.30);
           this._awardBonus(300, '完美起步 +300', 'cyan', audio, true);
         }
       } else scenery?.setStartLights?.(this.litLights, false);
@@ -154,7 +154,10 @@ export class RaceManager {
 
     const player = this.getPlayerRacer();
     if (player && this.phase === 'racing' && !player.eliminated) {
-      if (this._prevPlace !== null && player.place < this._prevPlace && this.raceTime > 2.5) this._awardBonus(200, '漂亮超车 +200', 'primary', audio, true);
+      if (this._prevPlace !== null && player.place < this._prevPlace && this.raceTime > 2.5) {
+        if (player.car) player.car.ers = Math.min(1, (player.car.ers || 0) + 0.22);
+        this._awardBonus(200, '漂亮超车 +200', 'primary', audio, true);
+      }
       this._prevPlace = player.place;
     }
 
@@ -167,7 +170,7 @@ export class RaceManager {
         const victim = active[active.length - 1];
         victim.eliminated = true; victim.finishTime = this.raceTime;
         this._triggerCallout(`淘汰：${victim.name}`, 'danger', 2.4, audio, 'danger');
-        this.elimTimer = 22.0;
+        this.elimTimer = 26.0;
         if (victim.isPlayer || active.length - 1 <= 1) {
           if (!victim.isPlayer && active[0]) { active[0].finished = true; active[0].finishTime = this.raceTime; }
           this.phase = 'finished'; this._buildResults();
@@ -197,15 +200,16 @@ export class RaceManager {
     if (this._slipCd > 0) this._slipCd -= dt;
     if (this._apexCd > 0) this._apexCd -= dt;
     if (tel.isDrifting) {
-      this._driftTime += dt; this.score += 45 * dt * this.combo; this.comboTimer = Math.max(this.comboTimer, 3.0);
+      this._driftTime += dt; this.score += 80 * dt * this.combo; this.comboTimer = Math.max(this.comboTimer, 4.5);
       if (this._driftTime > 0.65 && this._driftCd <= 0) { this._driftCd = 2.6; this._awardBonus(0, `极速漂移 ×${this.combo}`, 'amber', audio, true); }
     } else this._driftTime = 0;
     if (tel.slipstream > 0.35 && tel.speedAbs > 20) {
-      this._slipTime += dt; this.score += 30 * dt * this.combo;
+      this._slipTime += dt; this.score += 55 * dt * this.combo;
       if (this._slipTime > 0.75 && this._slipCd <= 0) { this._slipCd = 3.5; this._awardBonus(0, '尾流加速', 'cyan', audio, false); }
     } else this._slipTime = 0;
     const k = proj.sample.curvature, hw = this.track.halfWidth, lat = proj.lateral;
     if (this._apexCd <= 0 && Math.abs(k) > 1 / 150 && tel.speedAbs > 18 && (k > 0 ? lat < -hw * 0.45 : lat > hw * 0.45) && Math.abs(lat) < hw + 0.9) {
+      if (r.car) r.car.ers = Math.min(1, (r.car.ers || 0) + 0.15);
       this._apexCd = 4.0; this._awardBonus(120, '完美弯心 +120', 'amber', audio, true);
     }
   }
@@ -222,8 +226,8 @@ export class RaceManager {
     const totalDist = this.totalLaps * this.track.totalLength, pScore = Math.round(this.score);
     this.results = sorted.map((r) => {
       const sc = r.isPlayer ? pScore : Math.max(100, (7 - r.place) * 320);
-      const rank = (r.place === 1 && (sc >= 900 || this.newRecord)) || sc >= 2400 ? 'S'
-        : r.place <= 2 || sc >= 850 ? 'A' : r.place <= 4 || sc >= 350 ? 'B' : 'C';
+      const rank = r.place === 1 || sc >= 1600 ? 'S'
+        : r.place <= 2 || sc >= 650 ? 'A' : r.place <= 4 || sc >= 250 ? 'B' : 'C';
       return {
         place: r.place, name: r.name, isPlayer: r.isPlayer, color: r.color,
         bestLap: Number.isFinite(r.bestLap) ? r.bestLap : null,

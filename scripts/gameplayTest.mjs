@@ -218,6 +218,7 @@ function makeCar(id = 'rosso_gt') {
   const mockAudio = { playCountdownBeep() {}, playCallout() {}, playLapComplete() {} };
 
   // Countdown with sweet-spot throttle 0.60 → Perfect Start!
+  pCar.ers = 0.6;
   const ersBeforeLaunch = pCar.ers;
   let perfectStartErsGain = 0;
   for (let i = 0; i < 60 * 8 && rm.phase === 'countdown'; i++) {
