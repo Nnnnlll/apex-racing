@@ -232,11 +232,12 @@ export class VehiclePhysics {
     if (isAI) {
       this.steerNormalized += clamp(rawS * speedSens - this.steerNormalized, -8.0 * dt, 8.0 * dt);
     } else if (input.isKeyboardSteer !== false) {
+      const steerSens = clamp(input.steerSensitivity ?? 1.0, 0.5, 2.0);
       if (Math.abs(rawS) > 0.05) {
         const sgn = Math.sign(rawS);
-        this._steerHold = sgn === this._prevSteerSign ? Math.min(1, this._steerHold + dt * 2.4) : ((this._prevSteerSign = sgn), 0.12);
+        this._steerHold = sgn === this._prevSteerSign ? Math.min(1, this._steerHold + dt * 2.4 * steerSens) : ((this._prevSteerSign = sgn), 0.12);
         const tgt = rawS * speedSens;
-        let rate = (1.7 + 4.8 * this._steerHold * this._steerHold) * (0.45 + 0.55 * speedSens);
+        let rate = (1.7 + 4.8 * this._steerHold * this._steerHold) * (0.45 + 0.55 * speedSens) * steerSens;
         if (Math.sign(tgt) !== Math.sign(this.steerNormalized) && this.steerNormalized !== 0) rate *= 1.9;
         this.steerNormalized += clamp(tgt - this.steerNormalized, -rate * dt, rate * dt);
       } else {

@@ -73,6 +73,7 @@ class ApexGame {
       onOpenSettings: (o) => this.openSettings(o), onResume: () => this.resumeRace(),
       onRestart: () => this.startRace(this.currentMode), onQuitToMenu: () => this.enterMenu(),
       onWatchReplay: () => this.startReplay(), onSettingsChange: (p) => this.applySettingsPatch(p),
+      onOpenLayoutEditor: (o) => this.openLayoutEditor(o),
       onUiClick: () => { this.audio.resume(); this.audio.playUiClick(); }, onOrbitDrag: (d) => { this.showroomDrag += d; },
     });
     this.screens.showLoading(0.1, '初始化 WebGL 渲染管线...');
@@ -91,6 +92,7 @@ class ApexGame {
     this.particles = new ParticleSystem(this.scene);
     this.skidmarks = new SkidmarkSystem(this.scene, this.textures.skidTexture);
     this.hud = new GameHUD(this.uiRoot, null, this._isTouchEnabled());
+    this.input.setTouchSteerSensitivity(s.touchSteerSensitivity);
     this.hud.setTouchLayout(s.touchLayout);
     this.hud.setTouchHandlers((name, active) => this.input.setTouch(name, active));
     this.hud.setTouchSteerMode(this._touchSteer());
@@ -231,6 +233,24 @@ class ApexGame {
   async selectTrack(id) { this.sessionTrack = null; settings.update({ selectedTrack: id }); this.screens.showLoading(0.4, '正在切换赛道...'); await this._yield(); await this._loadTrack(id); this.screens.showTrackSelect(this._uiSettings()); }
   openSettings(origin) { this.prevModalOrigin = origin; if (origin === 'pause') this.state = APP.PAUSED; this.screens.showSettings(this._uiSettings(), () => { if (this.prevModalOrigin === 'pause') { this.state = APP.PAUSED; this.screens.showPause(this._uiSettings()); } else this.enterMenu(); }); }
 
+  openLayoutEditor(origin = 'pause') {
+    const wasHudHidden = this.hud.root.classList.contains('is-hidden');
+    this.screens.clear();
+    const finish = () => {
+      if (wasHudHidden) this.hud.show(false);
+      if (origin === 'pause') {
+        this.state = APP.PAUSED;
+        this.screens.showPause(this._uiSettings());
+      } else {
+        this.openSettings(this.prevModalOrigin);
+      }
+    };
+    this.hud.enterLayoutEditor(settings.get().touchLayout, {
+      onSave: (layout) => { this.applySettingsPatch({ touchLayout: layout }); finish(); },
+      onCancel: () => { finish(); },
+    });
+  }
+
   applySettingsPatch(patch) {
     if (patch.timeOfDay !== undefined) this.sessionTime = null;
     if (patch.weather !== undefined) this.sessionWeather = null;
@@ -248,6 +268,7 @@ class ApexGame {
     if (patch.camera) this.camCtrl.setMode(s.camera);
     if (patch.touchMode !== undefined) this.hud?.setTouchEnabled(this._isTouchEnabled());
     if (patch.touchSteer !== undefined) { const m = this._touchSteer(); this.hud?.setTouchSteerMode(m); this.input.setTiltEnabled(m === 'tilt'); }
+    if (patch.touchSteerSensitivity !== undefined) this.input.setTouchSteerSensitivity(s.touchSteerSensitivity);
     if (patch.touchLayout !== undefined) this.hud?.setTouchLayout(s.touchLayout);
     if (patch.assists?.autoShift !== undefined) this.hud?.setManualShift(!s.assists.autoShift);
     if (patch.masterVolume !== undefined || patch.sfxVolume !== undefined) this.audio.setVolumes(s.masterVolume, s.sfxVolume);
@@ -337,7 +358,6 @@ class ApexGame {
       if (r.isPlayer && isRacing && !AUTO_DRIVE && !isCount && !isFin && !r.car.telemetry.boosting) r.car.ers = Math.min(1, r.car.ers + 0.08 * dt);
       if (r.isPlayer && isRacing && r.car.gear !== prevGear && r.car.gear > 0) {
         this.audio.playGearShift(r.car.gear > prevGear);
-        if (this._isTouchEnabled()) try { navigator.vibrate?.(10); } catch {}
       }
       if (r.isPlayer && isRacing && r.car.telemetry.wallHit > 0.12) { this.audio.playImpact(r.car.telemetry.wallHit); this.particles.emitSparks(r.car.pos, 6); }
     }

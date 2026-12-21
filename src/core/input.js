@@ -1,80 +1,81 @@
-const FORM_TAGS = new Set(['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']);
-const PREVENT_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
+const EDGE_CODES = new Set(['KeyC', 'KeyR', 'Escape', 'KeyP', 'KeyE', 'KeyQ']);
 const EDGE_MAP = { shiftUp: 'KeyE', shiftDown: 'KeyQ', camera: 'KeyC', reset: 'KeyR', pause: 'Escape' };
 
 export class InputManager {
   constructor() {
     this.keys = new Set();
     this.edgePressed = new Set();
-    this.touch = { steerValue: null, throttle: 0, brake: 0, handbrake: false, boost: false };
+    this.gamepadIndex = null;
+    this._prevButtons = [];
+    this.touch = { steerDir: 0, throttle: 0, brake: 0, handbrake: false, boost: false };
+    this.touchSteerSensitivity = 1.0;
+    this.isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
     this.tiltEnabled = false;
     this.tiltSteer = 0;
-    this.gamepadIndex = null;
-    this._prevButtons = {};
+
     this.state = {
-      throttle: 0, brake: 0, steer: 0, rawSteerInput: 0, handbrake: false, boost: false,
-      shiftUp: false, shiftDown: false, camera: false, reset: false, pause: false, lookBack: false, isKeyboardSteer: true,
+      throttle: 0, brake: 0, steer: 0, rawSteerInput: 0,
+      handbrake: false, boost: false, shiftUp: false, shiftDown: false,
+      camera: false, reset: false, pause: false, lookBack: false,
+      isKeyboardSteer: true, isAnalogThrottle: false, isAnalogBrake: false,
+      steerSensitivity: 1.0,
     };
 
     this._onKeyDown = (e) => {
-      if (!FORM_TAGS.has(document.activeElement?.tagName) && PREVENT_KEYS.has(e.code)) e.preventDefault();
-      if (!this.keys.has(e.code)) this.edgePressed.add(e.code);
+      if (e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+      if (!this.keys.has(e.code) && EDGE_CODES.has(e.code)) this.edgePressed.add(e.code);
       this.keys.add(e.code);
     };
-    this._onKeyUp = (e) => this.keys.delete(e.code);
+    this._onKeyUp = (e) => { this.keys.delete(e.code); };
     this._onBlur = () => {
       this.keys.clear();
       this.edgePressed.clear();
-      Object.assign(this.touch, { steerValue: null, throttle: 0, brake: 0, handbrake: false, boost: false });
-      this.tiltSteer = 0;
+      this.touch.steerDir = 0;
+      this.touch.throttle = 0;
+      this.touch.brake = 0;
+      this.touch.handbrake = false;
+      this.touch.boost = false;
     };
-    this._onDeviceOrientation = this._onDeviceOrientation.bind(this);
-    this._onGPConn = (e) => { this.gamepadIndex = e.gamepad.index; };
-    this._onGPDisconn = (e) => { if (this.gamepadIndex === e.gamepad.index) this.gamepadIndex = null; };
+    this._onGPConn = (e) => { if (this.gamepadIndex === null) this.gamepadIndex = e.gamepad.index; };
+    this._onGPDisconn = (e) => { if (this.gamepadIndex === e.gamepad.index) { this.gamepadIndex = null; this._prevButtons = []; } };
+    this._onDeviceOrientation = (e) => {
+      if (!this.tiltEnabled) return;
+      const isLandscape = window.innerWidth >= window.innerHeight;
+      let raw = isLandscape ? (e.beta ?? 0) : (e.gamma ?? 0);
+      if (isLandscape && screen.orientation?.angle === 270) raw = -raw;
+      if (Math.abs(raw) < 3.5) { this.tiltSteer = 0; return; }
+      const s = Math.sign(raw) * Math.min(1, (Math.abs(raw) - 3.5) / 26);
+      this.tiltSteer = -s;
+    };
 
-    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keydown', this._onKeyDown, { passive: false });
     window.addEventListener('keyup', this._onKeyUp);
     window.addEventListener('blur', this._onBlur);
     window.addEventListener('gamepadconnected', this._onGPConn);
     window.addEventListener('gamepaddisconnected', this._onGPDisconn);
-
-    const hasTouch = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
-    const mq = (q) => !!window?.matchMedia?.(q).matches;
-    this.isCoarsePointer = mq('(pointer: coarse)');
-    this.isTouchDevice = hasTouch && (this.isCoarsePointer || !mq('(pointer: fine)'));
+    window.addEventListener('deviceorientation', this._onDeviceOrientation);
   }
 
-  _onDeviceOrientation(e) {
-    if (!this.tiltEnabled) return;
-    const angle = typeof screen !== 'undefined' && typeof screen.orientation?.angle === 'number'
-      ? screen.orientation.angle : (typeof window.orientation === 'number' ? window.orientation : 90);
-    const deg = angle === 90 ? -(e.beta || 0) : (angle === -90 || angle === 270) ? (e.beta || 0) : -(e.gamma || 0);
-    const abs = Math.abs(deg);
-    this.tiltSteer = abs < 3 ? 0 : Math.sign(deg) * Math.min(1, (abs - 3) / 26);
+  async setTiltEnabled(on) {
+    this.tiltEnabled = !!on;
+    if (!on) { this.tiltSteer = 0; return; }
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res !== 'granted') this.tiltEnabled = false;
+      } catch { this.tiltEnabled = false; }
+    }
   }
 
-  async setTiltEnabled(enabled) {
-    if (!enabled) {
-      this.tiltEnabled = false;
-      this.tiltSteer = 0;
-      window.removeEventListener('deviceorientation', this._onDeviceOrientation);
-      return false;
-    }
-    if (typeof DeviceOrientationEvent === 'undefined') return false;
-    try {
-      if (typeof DeviceOrientationEvent.requestPermission === 'function' && (await DeviceOrientationEvent.requestPermission()) !== 'granted') return false;
-      this.tiltEnabled = true;
-      window.addEventListener('deviceorientation', this._onDeviceOrientation);
-      return true;
-    } catch {
-      this.tiltEnabled = false;
-      return false;
-    }
+  setTouchSteerSensitivity(v) {
+    const n = Number(v);
+    this.touchSteerSensitivity = Number.isFinite(n) ? Math.max(0.6, Math.min(1.6, n)) : 1.0;
   }
 
   setTouch(name, active) {
     if (name === 'steer') {
-      this.touch.steerValue = active == null ? null : Math.max(-1, Math.min(1, Number(active) || 0));
+      const n = Number(active) || 0;
+      this.touch.steerDir = active == null || Math.abs(n) < 0.1 ? 0 : (n > 0 ? 1 : -1);
     } else if (name === 'throttle' || name === 'brake') {
       this.touch[name] = typeof active === 'number' ? Math.max(0, Math.min(1, active)) : active ? 1 : 0;
     } else if (name === 'handbrake' || name === 'boost') {
@@ -105,11 +106,18 @@ export class InputManager {
     const tThr = this.touch.throttle || 0, tBrk = this.touch.brake || 0;
     let throttle = Math.max(kThr, tThr), brake = Math.max(kBrk, tBrk);
     let isAnalogThrottle = tThr > kThr && tThr > 0 && tThr < 1, isAnalogBrake = tBrk > kBrk && tBrk > 0 && tBrk < 1;
-    let steer = 0, isKeyboardSteer = true;
+    let steer = 0, isKeyboardSteer = true, steerSensitivity = 1.0;
     const kL = k.has('KeyA') || k.has('ArrowLeft'), kR = k.has('KeyD') || k.has('ArrowRight');
-    if (kL || kR) steer = (kL ? 1 : 0) - (kR ? 1 : 0);
-    else if (this.touch.steerValue !== null) { steer = this.touch.steerValue; isKeyboardSteer = false; }
-    else if (this.tiltEnabled && Math.abs(this.tiltSteer) > 0.01) { steer = this.tiltSteer; isKeyboardSteer = false; }
+    if (kL || kR) {
+      steer = (kL ? 1 : 0) - (kR ? 1 : 0);
+    } else if (this.touch.steerDir !== 0) {
+      steer = this.touch.steerDir;
+      isKeyboardSteer = true;
+      steerSensitivity = this.touchSteerSensitivity;
+    } else if (this.tiltEnabled && Math.abs(this.tiltSteer) > 0.01) {
+      steer = this.tiltSteer;
+      isKeyboardSteer = false;
+    }
 
     let handbrake = k.has('Space') || this.touch.handbrake;
     let boost = k.has('ShiftLeft') || k.has('ShiftRight') || k.has('KeyN') || this.touch.boost;
@@ -124,7 +132,7 @@ export class InputManager {
     if (gp) {
       if (gp.throttle > throttle) { throttle = gp.throttle; isAnalogThrottle = true; }
       if (gp.brake > brake) { brake = gp.brake; isAnalogBrake = true; }
-      if (Math.abs(gp.steer) > 0.01) { steer = -gp.steer; isKeyboardSteer = false; }
+      if (Math.abs(gp.steer) > 0.01) { steer = -gp.steer; isKeyboardSteer = false; steerSensitivity = 1.0; }
       handbrake ||= gp.handbrake;
       boost ||= gp.boost;
       lookBack ||= gp.lookBack;
@@ -136,7 +144,11 @@ export class InputManager {
     }
 
     this.edgePressed.clear();
-    Object.assign(this.state, { throttle, brake, steer, rawSteerInput: steer, handbrake, boost, shiftUp, shiftDown, camera, reset, pause, lookBack, isKeyboardSteer, isAnalogThrottle, isAnalogBrake });
+    Object.assign(this.state, {
+      throttle, brake, steer, rawSteerInput: steer,
+      handbrake, boost, shiftUp, shiftDown, camera, reset, pause, lookBack,
+      isKeyboardSteer, isAnalogThrottle, isAnalogBrake, steerSensitivity,
+    });
     return this.state;
   }
 

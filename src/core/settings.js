@@ -2,21 +2,74 @@ const STORAGE_KEY = 'apex_racing_settings_v1';
 
 export const AI_DIFFICULTY_MULT = { rookie: 0.84, pro: 0.96, ace: 1.04 };
 
-export const DEFAULT_TOUCH_LAYOUT = { offsetY: 24, insetX: 28, scale: 1.0 };
+export const TOUCH_BUTTON_KEYS = [
+  'steerLeft',
+  'steerRight',
+  'throttle',
+  'brake',
+  'handbrake',
+  'boost',
+  'shiftUp',
+  'shiftDown',
+];
+
+export const DEFAULT_TOUCH_LAYOUT = {
+  opacity: 0.55,
+  buttons: {
+    steerLeft: { x: 0.085, y: 0.80, scale: 1.0 },
+    steerRight: { x: 0.215, y: 0.80, scale: 1.0 },
+    throttle: { x: 0.915, y: 0.80, scale: 1.0 },
+    boost: { x: 0.915, y: 0.55, scale: 1.0 },
+    brake: { x: 0.795, y: 0.82, scale: 1.0 },
+    handbrake: { x: 0.795, y: 0.59, scale: 1.0 },
+    shiftUp: { x: 0.695, y: 0.67, scale: 1.0 },
+    shiftDown: { x: 0.695, y: 0.83, scale: 1.0 },
+  },
+};
 
 const clamp = (v, lo, hi) => (Number.isFinite(v) ? (v < lo ? lo : v > hi ? hi : v) : lo);
-const clampLayout = (l = {}) => ({
-  offsetY: Math.round(clamp(Number(l.offsetY ?? DEFAULT_TOUCH_LAYOUT.offsetY), 0, 80)),
-  insetX: Math.round(clamp(Number(l.insetX ?? DEFAULT_TOUCH_LAYOUT.insetX), 8, 80)),
-  scale: Math.round(clamp(Number(l.scale ?? DEFAULT_TOUCH_LAYOUT.scale), 0.8, 1.3) * 100) / 100,
-});
+const round3 = (v) => Math.round(v * 1000) / 1000;
+const round2 = (v) => Math.round(v * 100) / 100;
+
+export function clampTouchLayout(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const hasNewButtons = src.buttons && typeof src.buttons === 'object';
+  const legacyScale = !hasNewButtons && Number.isFinite(Number(src.scale))
+    ? clamp(Number(src.scale), 0.7, 1.5)
+    : null;
+
+  const buttons = {};
+  for (const key of TOUCH_BUTTON_KEYS) {
+    const def = DEFAULT_TOUCH_LAYOUT.buttons[key];
+    const b = hasNewButtons && src.buttons[key] && typeof src.buttons[key] === 'object'
+      ? src.buttons[key]
+      : {};
+    const x = Number.isFinite(Number(b.x)) ? Number(b.x) : def.x;
+    const y = Number.isFinite(Number(b.y)) ? Number(b.y) : def.y;
+    const sc = Number.isFinite(Number(b.scale)) ? Number(b.scale) : (legacyScale ?? def.scale);
+    buttons[key] = {
+      x: round3(clamp(x, 0.03, 0.97)),
+      y: round3(clamp(y, 0.08, 0.94)),
+      scale: round2(clamp(sc, 0.7, 1.5)),
+    };
+  }
+
+  const opacity = Number.isFinite(Number(src.opacity)) ? Number(src.opacity) : DEFAULT_TOUCH_LAYOUT.opacity;
+  return {
+    opacity: round2(clamp(opacity, 0.25, 1.0)),
+    buttons,
+  };
+}
+
+const clampSteerSens = (v) => round2(clamp(Number.isFinite(Number(v)) ? Number(v) : 1.0, 0.6, 1.6));
 
 export const DEFAULT_SETTINGS = {
   quality: 'high',
   aiDifficulty: 'pro',
   touchMode: 'auto',
   touchSteer: 'buttons',
-  touchLayout: { ...DEFAULT_TOUCH_LAYOUT },
+  touchSteerSensitivity: 1.0,
+  touchLayout: clampTouchLayout(DEFAULT_TOUCH_LAYOUT),
   assists: { abs: true, tcs: true, esc: true, autoShift: true, steerAssist: true },
   camera: 'chase',
   units: 'kmh',
@@ -30,6 +83,23 @@ export const DEFAULT_SETTINGS = {
 };
 
 const clone = (o) => JSON.parse(JSON.stringify(o));
+
+function mergeTouchLayout(prev, patch) {
+  const base = clampTouchLayout(prev);
+  if (!patch || typeof patch !== 'object') return base;
+  const nextButtons = { ...base.buttons };
+  if (patch.buttons && typeof patch.buttons === 'object') {
+    for (const key of TOUCH_BUTTON_KEYS) {
+      if (patch.buttons[key] && typeof patch.buttons[key] === 'object') {
+        nextButtons[key] = { ...base.buttons[key], ...patch.buttons[key] };
+      }
+    }
+  }
+  return clampTouchLayout({
+    opacity: patch.opacity !== undefined ? patch.opacity : base.opacity,
+    buttons: nextButtons,
+  });
+}
 
 class SettingsStore {
   constructor() {
@@ -45,7 +115,8 @@ class SettingsStore {
         this.data = {
           ...clone(DEFAULT_SETTINGS),
           ...parsed,
-          touchLayout: clampLayout({ ...DEFAULT_TOUCH_LAYOUT, ...(parsed.touchLayout || {}) }),
+          touchSteerSensitivity: clampSteerSens(parsed.touchSteerSensitivity),
+          touchLayout: clampTouchLayout(parsed.touchLayout),
           assists: { ...DEFAULT_SETTINGS.assists, ...(parsed.assists || {}) },
         };
       }
@@ -67,10 +138,13 @@ class SettingsStore {
   }
 
   update(patch) {
-    const { assists, touchLayout, ...rest } = patch;
+    const { assists, touchLayout, touchSteerSensitivity, ...rest } = patch;
     Object.assign(this.data, rest);
+    if (touchSteerSensitivity !== undefined) {
+      this.data.touchSteerSensitivity = clampSteerSens(touchSteerSensitivity);
+    }
     if (assists) this.data.assists = { ...this.data.assists, ...assists };
-    if (touchLayout) this.data.touchLayout = clampLayout({ ...this.data.touchLayout, ...touchLayout });
+    if (touchLayout) this.data.touchLayout = mergeTouchLayout(this.data.touchLayout, touchLayout);
     this.save();
     for (const cb of this.listeners) cb(this.data, patch);
   }
