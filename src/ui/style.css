@@ -268,6 +268,17 @@ button:focus-visible, input:focus-visible { outline: 1px solid var(--accent); ou
 .hud-replay-tag.visible { display: inline-flex; }
 .hud-replay-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 
+.hud-fps-badge {
+  position: fixed; top: calc(max(16px, env(safe-area-inset-top)) + 64px); left: max(18px, env(safe-area-inset-left)); right: auto;
+  padding: 4px 9px; border-radius: 999px; background: rgba(10, 13, 18, 0.72); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+  border: 1px solid rgba(255, 255, 255, 0.14); box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+  font-family: var(--font-mono); font-size: 11px; font-weight: 700; line-height: 1.1; letter-spacing: 0.03em;
+  color: var(--green); font-variant-numeric: tabular-nums; pointer-events: none; z-index: 15;
+}
+.hud-fps-badge.is-hidden { display: none; }
+.hud-fps-badge.is-fps-warn { color: var(--amber); border-color: rgba(245, 158, 11, 0.42); }
+.hud-fps-badge.is-fps-low { color: var(--red); border-color: rgba(242, 76, 39, 0.48); }
+
 .hud-tr-wrap { position: fixed; top: max(16px, env(safe-area-inset-top)); right: max(18px, env(safe-area-inset-right)); display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
 .hud-top-right { width: 204px; padding: 8px 12px 9px; display: flex; flex-direction: column; gap: 3px; }
 .hud-time-head { display: flex; justify-content: space-between; align-items: center; }
@@ -629,6 +640,15 @@ button:focus-visible, input:focus-visible { outline: 1px solid var(--accent); ou
 .orientation-actions { display: flex; flex-direction: column; gap: 10px; }
 .orientation-actions .btn-primary { width: 100%; height: 40px; }
 @media (orientation: portrait) and (max-width: 767px) { .orientation-guard:not(.dismissed) { display: flex; } }
+.orientation-toast {
+  position: fixed; top: max(12px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  max-width: min(90vw, 380px); padding: 7px 14px; border-radius: 999px;
+  background: rgba(10, 13, 18, 0.88); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+  border: 1px solid rgba(242, 76, 39, 0.45); box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  color: var(--text); font-size: 12px; font-weight: 500; line-height: 1.35; text-align: center;
+  pointer-events: none; opacity: 0; visibility: hidden; transition: opacity 220ms var(--ease), visibility 220ms var(--ease); z-index: 95;
+}
+.orientation-toast.visible { opacity: 1; visibility: visible; }
 
 .debug-info {
   position: fixed; top: 8px; left: 50%; transform: translateX(-50%); padding: 5px 10px;
@@ -699,11 +719,14 @@ button:focus-visible, input:focus-visible { outline: 1px solid var(--accent); ou
   .track-card-desc { display: none; }
   .track-card-meta, .track-card-best { font-size: 10px; }
   .track-options { gap: 6px 10px; padding-top: 7px; }
-  .seg-btn { padding: 4px 8px; font-size: 11px; }
-  .settings-panel { width: min(760px, 95vw); }
-  .settings-grid { gap: 6px 14px; }
-  .setting-row { font-size: 11.5px; }
-  .toggle-row { padding: 5px 8px; font-size: 11px; }
+  .seg-btn { padding: 3px 8px; font-size: 10.5px; }
+  .settings-panel { width: min(760px, 95vw); padding: 8px 12px; }
+  .settings-panel .panel-header { padding-bottom: 5px; margin-bottom: 5px; }
+  .settings-grid { gap: 4px 14px; }
+  .setting-row { font-size: 11px; }
+  .setting-section-title { margin-top: 2px; padding-top: 5px; font-size: 11px; }
+  .assists-grid { gap: 5px; }
+  .toggle-row { padding: 4px 8px; font-size: 11px; }
   .results-row { padding: 5px 9px; font-size: 11.5px; }
 
   /* Zero-Overlap Mobile Landscape HUD */
@@ -726,6 +749,7 @@ button:focus-visible, input:focus-visible { outline: 1px solid var(--accent); ou
   .hud-sector-bar { height: 3px; }
   .hud-quick-bar { gap: 2px; padding: 2px; }
   .hud-quick-btn { width: 32px; min-width: 32px; height: 32px; }
+  .hud-fps-badge { top: max(42px, calc(env(safe-area-inset-top) + 36px)); left: calc(max(12px, env(safe-area-inset-left)) + 108px); right: auto; padding: 3px 8px; font-size: 10px; }
 
   .hud-telemetry-panel { display: none; }
   .hud-cluster-panel, .hud-root.has-touch .hud-cluster-panel {

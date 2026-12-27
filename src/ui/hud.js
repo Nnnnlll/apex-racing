@@ -52,6 +52,9 @@ export class GameHUD {
     this._editorCallbacks = null;
     this._selectedBtnKey = 'steerLeft';
     this._lastCameraLabel = '';
+    this._showFps = false;
+    this._fpsUpdateAt = 0;
+    this._lastFpsText = '';
     this._gTrail = [];
     this._c = {};
 
@@ -75,6 +78,7 @@ export class GameHUD {
         </div>
         <div class="hud-replay-tag" id="hud-replay-tag"><span class="hud-replay-dot"></span><span>回放模式</span></div>
       </div>
+      <div class="hud-fps-badge is-hidden" id="hud-fps-badge" aria-label="帧率">-- FPS</div>
       <div class="hud-tr-wrap">
         <div class="hud-box hud-top-right">
           <div class="hud-time-head"><span class="hud-mode-label" id="hud-mode-label">大奖赛</span><span class="hud-delta" id="hud-delta"></span></div>
@@ -181,6 +185,7 @@ export class GameHUD {
     const q = (s) => this.root.querySelector(s);
     this.el = {
       pos: q('#hud-pos'), lap: q('#hud-lap'), score: q('#hud-score-val'), replay: q('#hud-replay-tag'),
+      fpsBadge: q('#hud-fps-badge'),
       mode: q('#hud-mode-label'), lapTime: q('#hud-lap-time'), bestLap: q('#hud-best-lap'), delta: q('#hud-delta'),
       barB: q('#hud-bar-brake'), barT: q('#hud-bar-throttle'), speed: q('#hud-speed-val'), unit: q('#hud-speed-unit'),
       gear: q('#hud-gear-badge'), rpm: q('#hud-rpm-text'), ersRow: q('#hud-ers-row'), ersFill: q('#hud-ers-fill'),
@@ -633,6 +638,25 @@ export class GameHUD {
   setTouchEnabled(on) { this.isTouchDevice = !!on; this.root.classList.toggle('has-touch', this.isTouchDevice); }
   setTouchSteerMode(mode) { this.root.classList.toggle('touch-tilt-mode', mode === 'tilt'); }
   setManualShift(on) { this.root.classList.toggle('manual-shift', !!on); }
+  setShowFps(on) {
+    this._showFps = !!on;
+    this.el.fpsBadge?.classList.toggle('is-hidden', !this._showFps);
+    if (this._showFps) this._fpsUpdateAt = 0;
+  }
+  updateFps(fps) {
+    if (!this._showFps || !this.el.fpsBadge) return;
+    const now = performance.now();
+    if (now - this._fpsUpdateAt < 350) return;
+    this._fpsUpdateAt = now;
+    const val = Math.max(0, Math.round(Number.isFinite(fps) ? fps : 0));
+    const txt = `${val} FPS`;
+    if (txt !== this._lastFpsText) {
+      this._lastFpsText = txt;
+      this.el.fpsBadge.textContent = txt;
+    }
+    this.el.fpsBadge.classList.toggle('is-fps-warn', val >= 35 && val < 55);
+    this.el.fpsBadge.classList.toggle('is-fps-low', val < 35);
+  }
   show(visible) { this.root.classList.toggle('is-hidden', !visible); }
 
   _initCanvases() {

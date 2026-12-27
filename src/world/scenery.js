@@ -101,9 +101,10 @@ function buildMountainRangeMesh(bounds, theme) {
   return mesh;
 }
 
-export function buildScenery(track, textures, density = 1.0, isNight = false) {
+export function buildScenery(track, textures, density = 1.0, isNight = false, shadowsEnabled = false) {
   const { def, samples, sampleCount, ds, halfWidth, wallOffset, terrainHeight, bounds } = track;
   const group = new THREE.Group(); group.name = `scenery_${def.id}`;
+  const shadowCasters = [];
   const rand = seededRand(def.id === 'coastal_gp' ? 101 : def.id === 'alpine_ridge' ? 202 : 303);
   const dummy = new THREE.Object3D(), color = new THREE.Color(), mTmp = new THREE.Matrix4();
 
@@ -191,23 +192,73 @@ export function buildScenery(track, textures, density = 1.0, isNight = false) {
     new THREE.BoxGeometry(16, 0.7, gsLen + 4).translate(-5.5, tiers * 1.25 + 4.8, 0).applyMatrix4(mTmp.compose(gsPos, trackQ, oneV)),
   ]), new THREE.MeshStandardMaterial({ color: 0xbcc3cc, roughness: 0.58, metalness: 0.18 })));
 
+  const propObstacles = [];
+  const pitRLen = Math.hypot(pitS.right.x, pitS.right.z) || 1;
+  const pitRx = pitS.right.x / pitRLen, pitRz = pitS.right.z / pitRLen;
+  const pitTLen = Math.hypot(pitS.tangent.x, pitS.tangent.z) || 1;
+  const pitTx = pitS.tangent.x / pitTLen, pitTz = pitS.tangent.z / pitTLen;
+  for (let lz = -52; lz <= 52; lz += 13) {
+    propObstacles.push({ x: pitPos.x - pitRx * 1.5 + pitTx * lz, z: pitPos.z - pitRz * 1.5 + pitTz * lz, r: 11.0 });
+  }
+  for (let lz = -45; lz <= 45; lz += 15) {
+    propObstacles.push({ x: gsPos.x - pitRx * 5.5 + pitTx * lz, z: gsPos.z - pitRz * 5.5 + pitTz * lz, r: 9.5 });
+  }
+  const inBuildingZone = (x, z, pad) => {
+    const pdx = x - pitPos.x, pdz = z - pitPos.z;
+    const plx = pdx * pitRx + pdz * pitRz, plz = pdx * pitTx + pdz * pitTz;
+    if (plx >= -11.5 - pad && plx <= 8.5 + pad && Math.abs(plz) <= 57 + pad) return true;
+    const gdx = x - gsPos.x, gdz = z - gsPos.z;
+    const glx = gdx * pitRx + gdz * pitRz, glz = gdx * pitTx + gdz * pitTz;
+    return glx >= -13.7 - pad && glx <= 2.7 + pad && Math.abs(glz) <= 50 + pad;
+  };
+  const isBlockedByProps = (x, z, rScale, pad, bldPad) => {
+    if (inBuildingZone(x, z, bldPad)) return true;
+    for (let j = 0; j < propObstacles.length; j++) {
+      const o = propObstacles[j], lim = o.r * rScale + pad;
+      const dx = x - o.x, dz = z - o.z;
+      if (dx * dx + dz * dz < lim * lim) return true;
+    }
+    return false;
+  };
+
   // 3. Instanced Sponsor Billboards (4 calls instead of ~30)
-  const boardGeo = new THREE.BoxGeometry(10.5, 2.1, 0.25);
+  const boardGeo = new THREE.BoxGeometry(8.6, 1.85, 0.22);
   const boardMats = textures.sponsorTextures.map((tex) => new THREE.MeshStandardMaterial({
     map: tex, roughness: 0.58, metalness: 0.08, emissiveMap: tex, emissive: new THREE.Color(isNight ? 0x555555 : 0x000000),
   }));
-  const bBuckets = boardMats.map(() => []), bStride = Math.max(12, Math.floor(sampleCount / 34));
+  const bBuckets = boardMats.map(() => []), postList = [], bStride = Math.max(12, Math.floor(sampleCount / 34));
   for (let i = 10; i < sampleCount - 10; i += bStride) {
     const s = samples[i];
     if (Math.abs(s.curvature) < 1 / 380 && i % (bStride * 2) !== 0) continue;
-    dummy.position.copy(s.pos).addScaledVector(s.right, (s.curvature >= 0 ? 1 : -1) * (wallOffset + 1));
-    dummy.position.y = s.pos.y + 1.35; dummy.scale.set(1, 1, 1); dummy.lookAt(s.pos.x, dummy.position.y, s.pos.z); dummy.updateMatrix();
+    const sd = s.curvature >= 0 ? 1 : -1, off = sd * (wallOffset + 2.35);
+    const bx = s.pos.x + s.right.x * off, bz = s.pos.z + s.right.z * off;
+    // Skip if either end of the 8.6m billboard encroaches on the curved guardrail
+    const e1 = Math.abs(track.project({ x: bx + s.tangent.x * 4.3, y: 0, z: bz + s.tangent.z * 4.3 }, i).lateral);
+    const e2 = Math.abs(track.project({ x: bx - s.tangent.x * 4.3, y: 0, z: bz - s.tangent.z * 4.3 }, i).lateral);
+    if (e1 < wallOffset + 1.05 || e2 < wallOffset + 1.05) continue;
+    const railY = s.pos.y + s.right.y * off;
+    const gndY = terrainHeight(bx, bz);
+    const boardY = Math.max(railY + 1.72, gndY + 1.15);
+    dummy.position.set(bx, boardY, bz);
+    dummy.scale.set(1, 1, 1); dummy.lookAt(s.pos.x, boardY, s.pos.z); dummy.updateMatrix();
     bBuckets[i % boardMats.length].push(dummy.matrix.clone());
+    propObstacles.push(
+      { x: bx, z: bz, r: 6.5 },
+      { x: bx + s.tangent.x * 3.5, z: bz + s.tangent.z * 3.5, r: 6.5 },
+      { x: bx - s.tangent.x * 3.5, z: bz - s.tangent.z * 3.5, r: 6.5 }
+    );
+    // Dual support legs reaching down into the slope
+    const postH = Math.max(1.2, (boardY - 0.85) - Math.min(railY - 0.2, gndY - 0.5));
+    for (const dx of [-3.1, 3.1]) {
+      dummy.position.set(bx + s.tangent.x * dx, boardY - 0.85 - postH * 0.5, bz + s.tangent.z * dx);
+      dummy.rotation.set(0, 0, 0); dummy.scale.set(1, postH / 1.5, 1); dummy.updateMatrix();
+      postList.push(dummy.matrix.clone());
+    }
   }
   bBuckets.forEach((m, bi) => { if (m.length) group.add(mkInstanced(boardGeo, boardMats[bi], m)); });
 
   // 4. Instanced Corner Chevrons + 150m/100m/50m Brake Boards + Posts
-  const chevList = [], brakeLists = [[], [], []], postList = [], chevT = 1 / 175;
+  const chevList = [], brakeLists = [[], [], []], chevT = 1 / 175;
   for (let i = 18; i < sampleCount - 18;) {
     if (Math.abs(samples[i].curvature) <= chevT) { i++; continue; }
     const sign = Math.sign(samples[i].curvature), st = i;
@@ -219,22 +270,28 @@ export function buildScenery(track, textures, density = 1.0, isNight = false) {
     if (en - st >= 4) {
       const outer = sign > 0 ? 1 : -1, step = Math.max(4, Math.floor((en - st) / 5));
       for (let c = st; c <= en; c += step) {
-        const s = samples[c], sP = samples[(c - 4 + sampleCount) % sampleCount];
-        dummy.position.copy(s.pos).addScaledVector(s.right, outer * (wallOffset + 0.65));
-        dummy.position.y = s.pos.y + 1.55; dummy.scale.set(1, 1, 1); dummy.lookAt(sP.pos.x, dummy.position.y, sP.pos.z);
+        const s = samples[c], sP = samples[(c - 4 + sampleCount) % sampleCount], off = outer * (wallOffset + 1.05);
+        const baseY = s.pos.y + s.right.y * off;
+        const cx = s.pos.x + s.right.x * off, cz = s.pos.z + s.right.z * off;
+        dummy.position.set(cx, baseY + 1.55, cz);
+        dummy.scale.set(1, 1, 1); dummy.lookAt(sP.pos.x, dummy.position.y, sP.pos.z);
         if (sign > 0) dummy.rotateZ(Math.PI);
         dummy.updateMatrix(); chevList.push(dummy.matrix.clone());
-        dummy.rotation.set(0, 0, 0); dummy.position.y = s.pos.y + 0.75; dummy.updateMatrix(); postList.push(dummy.matrix.clone());
+        propObstacles.push({ x: cx, z: cz, r: 5.0 });
+        dummy.rotation.set(0, 0, 0); dummy.position.set(cx, baseY + 0.5, cz); dummy.scale.set(1, 1.4, 1); dummy.updateMatrix(); postList.push(dummy.matrix.clone());
       }
       if (peak > 1 / 160) {
         [150, 100, 50].forEach((dm, bi) => {
           const bs = (st - Math.round(dm / ds) + sampleCount) % sampleCount;
           if (bs < 22 || bs > sampleCount - 12 || Math.abs(samples[bs].curvature) > chevT) return;
-          const s = samples[bs], sP = samples[(bs - 5 + sampleCount) % sampleCount];
-          dummy.position.copy(s.pos).addScaledVector(s.right, outer * (wallOffset + 0.55));
-          dummy.position.y = s.pos.y + 1.45; dummy.scale.set(1, 1, 1); dummy.lookAt(sP.pos.x, dummy.position.y, sP.pos.z); dummy.updateMatrix();
+          const s = samples[bs], sP = samples[(bs - 5 + sampleCount) % sampleCount], off = outer * (wallOffset + 0.95);
+          const baseY = s.pos.y + s.right.y * off;
+          const bkx = s.pos.x + s.right.x * off, bkz = s.pos.z + s.right.z * off;
+          dummy.position.set(bkx, baseY + 1.45, bkz);
+          dummy.scale.set(1, 1, 1); dummy.lookAt(sP.pos.x, dummy.position.y, sP.pos.z); dummy.updateMatrix();
           brakeLists[bi].push(dummy.matrix.clone());
-          dummy.rotation.set(0, 0, 0); dummy.position.y = s.pos.y + 0.7; dummy.updateMatrix(); postList.push(dummy.matrix.clone());
+          propObstacles.push({ x: bkx, z: bkz, r: 4.5 });
+          dummy.rotation.set(0, 0, 0); dummy.position.set(bkx, baseY + 0.4, bkz); dummy.scale.set(1, 1.4, 1); dummy.updateMatrix(); postList.push(dummy.matrix.clone());
         });
       }
     }
@@ -251,19 +308,27 @@ export function buildScenery(track, textures, density = 1.0, isNight = false) {
   const lampInt = def.theme === 'city' ? 24 : 48, lampList = [];
   for (let k = 0; k < sampleCount; k += lampInt) {
     const s = samples[k], sides = def.theme === 'city' ? [-1, 1] : [(k / lampInt) % 2 === 0 ? 1 : -1];
-    for (const sd of sides) lampList.push({ p: s.pos.clone().addScaledVector(s.right, sd * (wallOffset + 0.8)), s, sd });
+    for (const sd of sides) {
+      const p = s.pos.clone().addScaledVector(s.right, sd * (wallOffset + 0.8));
+      lampList.push({ p, s, sd });
+      propObstacles.push({ x: p.x, z: p.z, r: 5.0 });
+    }
   }
-  const lampGeo = mergeList([new THREE.CylinderGeometry(0.11, 0.16, 8.2, 6).translate(0, 4, 0), new THREE.BoxGeometry(0.14, 0.14, 1.7).translate(0, 8.12, -0.72)]);
+  const lampGeo = mergeList([new THREE.CylinderGeometry(0.11, 0.16, 8.3, 6).translate(0, 4.05, 0), new THREE.BoxGeometry(0.14, 0.14, 1.7).translate(0, 8.12, -0.72)]);
   const poles = new THREE.InstancedMesh(lampGeo, new THREE.MeshStandardMaterial({ color: 0x30363e, roughness: 0.52, metalness: 0.62 }), lampList.length);
   const nightLamp = new THREE.Color(1.08, 0.94, 0.74), dayLamp = new THREE.Color(0x8c95a0);
   const lampBulbMat = new THREE.MeshBasicMaterial({ color: (isNight ? nightLamp : dayLamp).clone() });
   const bulbs = new THREE.InstancedMesh(new THREE.BoxGeometry(1.3, 0.16, 0.42), lampBulbMat, lampList.length);
   lampList.forEach((lp, idx) => {
     const yaw = Math.atan2(lp.s.right.x * lp.sd, lp.s.right.z * lp.sd);
-    dummy.position.set(lp.p.x, lp.s.pos.y, lp.p.z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(1, 1, 1); dummy.updateMatrix();
+    const railY = lp.s.pos.y + lp.s.right.y * lp.sd * (wallOffset + 0.8);
+    const poleY = Math.min(railY, terrainHeight(lp.p.x, lp.p.z)) - 0.35;
+    const poleScaleY = Math.max(1.0, (railY + 8.12 - poleY) / 8.12);
+    dummy.position.set(lp.p.x, poleY, lp.p.z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(1, poleScaleY, 1); dummy.updateMatrix();
     poles.setMatrixAt(idx, dummy.matrix);
     const hd = lp.p.clone().addScaledVector(lp.s.right, -lp.sd * 1.45);
-    dummy.position.set(hd.x, lp.s.pos.y + 8, hd.z); dummy.updateMatrix(); bulbs.setMatrixAt(idx, dummy.matrix);
+    dummy.position.set(hd.x, railY + 8.0, hd.z); dummy.rotation.set(0, yaw, 0); dummy.scale.set(1, 1, 1); dummy.updateMatrix();
+    bulbs.setMatrixAt(idx, dummy.matrix);
   });
   poles.instanceMatrix.needsUpdate = bulbs.instanceMatrix.needsUpdate = true;
   group.add(poles, bulbs);
@@ -277,9 +342,9 @@ export function buildScenery(track, textures, density = 1.0, isNight = false) {
   let buildingMat = null;
   if (def.theme === 'city') {
     const bCnt = Math.floor(240 * density);
-    const cloneW = (t) => { const c = t.clone(); c.needsUpdate = true; c.wrapS = c.wrapT = THREE.RepeatWrapping; c.repeat.set(1, 2); return c; };
+    const setWrap = (t) => { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(1, 2); t.needsUpdate = true; return t; };
     buildingMat = new THREE.MeshStandardMaterial({
-      color: 0x181e28, map: cloneW(textures.buildingWindowMap), emissiveMap: cloneW(textures.buildingWindowEmissive),
+      color: 0x181e28, map: setWrap(textures.buildingWindowMap), emissiveMap: setWrap(textures.buildingWindowEmissive),
       emissive: new THREE.Color(isNight ? 0xd8c3a2 : 0x1c222b), emissiveIntensity: isNight ? 0.42 : 0.05, roughness: 0.36, metalness: 0.62,
     });
     const bld = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), buildingMat, bCnt);
@@ -289,32 +354,244 @@ export function buildScenery(track, textures, density = 1.0, isNight = false) {
       const bx = s.pos.x + s.right.x * sd * d + (rand() - 0.5) * 40, bz = s.pos.z + s.right.z * sd * d + (rand() - 0.5) * 40;
       const bw = 18 + rand() * 34, bd = 18 + rand() * 34;
       if (Math.abs(track.project({ x: bx, y: 0, z: bz }, -1).lateral) < wallOffset + Math.max(bw, bd) * 0.68 + 6) continue;
+      if (inBuildingZone(bx, bz, Math.max(bw, bd) * 0.55 + 4)) continue;
       const bh = 24 + Math.pow(rand(), 1.5) * 145, tint = 0.72 + rand() * 0.32;
       dummy.position.set(bx, bh * 0.5 - 0.5, bz); dummy.rotation.set(0, Math.floor(rand() * 4) * (Math.PI / 2), 0); dummy.scale.set(bw, bh, bd); dummy.updateMatrix();
       bld.setMatrixAt(placed, dummy.matrix); bld.setColorAt(placed, color.setRGB(tint * 0.9, tint * 0.95, tint * 1.04)); placed++;
     }
     bld.count = placed; bld.instanceMatrix.needsUpdate = true; if (bld.instanceColor) bld.instanceColor.needsUpdate = true; group.add(bld);
   } else {
-    const isAlp = def.theme === 'alpine', tCnt = Math.floor((isAlp ? 620 : 340) * density);
-    const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.28, 0.42, 3.6, 5), new THREE.MeshStandardMaterial({ color: 0x4b382a, roughness: 0.95 }), tCnt);
-    const crowns = new THREE.InstancedMesh(isAlp ? new THREE.ConeGeometry(2.6, 9.5, 6) : new THREE.DodecahedronGeometry(3.2, 0),
-      new THREE.MeshStandardMaterial({ color: isAlp ? 0x2e4c32 : 0x3f6137, roughness: 0.9, flatShading: true }), tCnt);
-    let placed = 0;
-    for (let tr = 0; placed < tCnt && tr < tCnt * 12; tr++) {
-      const s = samples[Math.floor(rand() * sampleCount)], sd = rand() > 0.5 ? 1 : -1, d = wallOffset + 10 + Math.pow(rand(), 1.3) * 260;
-      const tx = s.pos.x + s.right.x * sd * d + (rand() - 0.5) * 30, tz = s.pos.z + s.right.z * sd * d + (rand() - 0.5) * 30;
-      const th = terrainHeight(tx, tz);
-      if ((!isAlp && th < -0.2) || (isAlp && th > 95) || Math.abs(track.project({ x: tx, y: 0, z: tz }, -1).lateral) < wallOffset + 6) continue;
-      const sc = 0.78 + rand() * 0.95, sh = 0.78 + rand() * 0.36;
-      dummy.position.set(tx, th + 1.5 * sc, tz); dummy.rotation.set(0, rand() * Math.PI * 2, 0); dummy.scale.setScalar(sc); dummy.updateMatrix();
-      trunks.setMatrixAt(placed, dummy.matrix);
-      dummy.position.set(tx, th + (isAlp ? 6.2 : 4.8) * sc, tz);
-      dummy.scale.set(sc * (isAlp ? 1 : 1.15), sc * (isAlp ? 1.15 : 0.85), sc * (isAlp ? 1 : 1.15)); dummy.updateMatrix();
-      crowns.setMatrixAt(placed, dummy.matrix); crowns.setColorAt(placed, color.setRGB(sh, sh * (0.95 + rand() * 0.1), sh)); placed++;
+    const isAlp = def.theme === 'alpine';
+    if (isAlp) {
+      const tCnt = Math.floor(620 * density);
+      const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.28, 0.42, 3.6, 5), new THREE.MeshStandardMaterial({ color: 0x4b382a, roughness: 0.95 }), tCnt);
+      const crowns = new THREE.InstancedMesh(new THREE.ConeGeometry(2.6, 9.5, 6), new THREE.MeshStandardMaterial({ color: 0x2e4c32, roughness: 0.9, flatShading: true }), tCnt);
+      let placed = 0;
+      for (let tr = 0; placed < tCnt && tr < tCnt * 16; tr++) {
+        const s = samples[Math.floor(rand() * sampleCount)], sd = rand() > 0.5 ? 1 : -1, d = wallOffset + 10 + Math.pow(rand(), 1.3) * 260;
+        const tx = s.pos.x + s.right.x * sd * d + (rand() - 0.5) * 30, tz = s.pos.z + s.right.z * sd * d + (rand() - 0.5) * 30;
+        const th = terrainHeight(tx, tz);
+        if (th > 95 || Math.abs(track.project({ x: tx, y: 0, z: tz }, -1).lateral) < wallOffset + 8.0) continue;
+        if (isBlockedByProps(tx, tz, 1.0, 2.2, 5.5)) continue;
+        const sc = 0.78 + rand() * 0.95, sh = 0.78 + rand() * 0.36;
+        dummy.position.set(tx, th + 1.5 * sc, tz); dummy.rotation.set(0, rand() * Math.PI * 2, 0); dummy.scale.setScalar(sc); dummy.updateMatrix();
+        trunks.setMatrixAt(placed, dummy.matrix);
+        dummy.position.set(tx, th + 6.2 * sc, tz);
+        dummy.scale.set(sc, sc * 1.15, sc); dummy.updateMatrix();
+        crowns.setMatrixAt(placed, dummy.matrix); crowns.setColorAt(placed, color.setRGB(sh, sh * (0.95 + rand() * 0.1), sh)); placed++;
+      }
+      trunks.count = crowns.count = placed; trunks.instanceMatrix.needsUpdate = crowns.instanceMatrix.needsUpdate = true;
+      if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
+      group.add(trunks, crowns, buildMountainRangeMesh(bounds, def.theme));
+    } else {
+      const tCnt = Math.floor(340 * density), sCnt = Math.floor(190 * density);
+      const trunkParts = [new THREE.CylinderGeometry(0.18, 0.38, 3.9, 7).translate(0, 1.75, 0)];
+      const limbSpecs = [[0.2, 2.65], [2.3, 3.05], [4.4, 3.45]];
+      for (const [az, ly] of limbSpecs) {
+        const limb = new THREE.CylinderGeometry(0.07, 0.16, 2.2, 5);
+        limb.translate(0, 1.0, 0).rotateZ(0.55).rotateY(az).translate(0, ly, 0);
+        trunkParts.push(limb);
+      }
+      const trunkGeo = mergeList(trunkParts);
+      const trunkMat = new THREE.MeshStandardMaterial({ map: textures.barkColor, color: 0xc8b5a0, roughness: 0.94, metalness: 0.0 });
+      const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, tCnt);
+
+      const bakeCanopyAO = (geo, cy, yMin, ySpan, baseAO, aoRange) => {
+        const p = geo.attributes.position, n = geo.attributes.normal, cols = new Float32Array(p.count * 3);
+        const vn = new THREE.Vector3();
+        for (let i = 0; i < p.count; i++) {
+          const px = p.getX(i), py = p.getY(i), pz = p.getZ(i);
+          vn.set(px * 0.72, (py - cy) * 0.72 + 1.35, pz * 0.72).normalize();
+          n.setXYZ(i, vn.x, vn.y, vn.z);
+          const t = Math.max(0, Math.min(1, (py - yMin) / ySpan));
+          const ao = baseAO + aoRange * t;
+          cols[i * 3] = ao * (0.98 + 0.06 * t);
+          cols[i * 3 + 1] = ao;
+          cols[i * 3 + 2] = ao * (0.96 - 0.06 * t);
+        }
+        geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+        return geo;
+      };
+
+      const clusters = [[0, 5.4, 0, 3.8], [-1.55, 4.4, 0.85, 3.1], [1.6, 4.5, 0.7, 3.0], [0.25, 4.3, -1.55, 3.1], [-1.0, 5.8, -0.7, 2.7], [1.05, 5.7, 0.8, 2.6]];
+      const cParts = [];
+      for (const [cx, cy, cz, sz] of clusters) {
+        const ang = rand() * Math.PI * 2;
+        cParts.push(
+          new THREE.PlaneGeometry(sz, sz).rotateY(ang).translate(cx, cy, cz),
+          new THREE.PlaneGeometry(sz, sz).rotateY(ang + Math.PI * 0.5).translate(cx, cy, cz),
+          new THREE.PlaneGeometry(sz, sz).rotateX(0.62).rotateY(rand() * Math.PI * 2).translate(cx, cy, cz)
+        );
+      }
+      const canopyGeo = bakeCanopyAO(mergeList(cParts), 4.8, 2.6, 4.6, 0.66, 0.42);
+      const foliageMat = new THREE.MeshStandardMaterial({
+        map: textures.foliageColor, alphaTest: 0.42, side: THREE.DoubleSide,
+        roughness: 0.86, metalness: 0.0, vertexColors: true, envMapIntensity: 0.35,
+      });
+      const foliageDepthMat = new THREE.MeshDepthMaterial({
+        depthPacking: THREE.RGBADepthPacking, map: textures.foliageColor, alphaTest: 0.45,
+      });
+      const crowns = new THREE.InstancedMesh(canopyGeo, foliageMat, tCnt);
+      crowns.customDepthMaterial = foliageDepthMat;
+
+      let placed = 0;
+      for (let tr = 0; placed < tCnt && tr < tCnt * 18; tr++) {
+        const s = samples[Math.floor(rand() * sampleCount)], sd = rand() > 0.5 ? 1 : -1, d = wallOffset + 10 + Math.pow(rand(), 1.3) * 260;
+        const tx = s.pos.x + s.right.x * sd * d + (rand() - 0.5) * 30, tz = s.pos.z + s.right.z * sd * d + (rand() - 0.5) * 30;
+        const th = terrainHeight(tx, tz);
+        if (th < -0.2 || Math.abs(track.project({ x: tx, y: 0, z: tz }, -1).lateral) < wallOffset + 8.0) continue;
+        if (isBlockedByProps(tx, tz, 1.0, 2.2, 5.5)) continue;
+        const sc = 0.78 + rand() * 0.85;
+        const sx = sc * (0.85 + rand() * 0.40), sy = sc * (0.82 + rand() * 0.36);
+        dummy.position.set(tx, th - 0.35, tz); dummy.rotation.set(0, rand() * Math.PI * 2, 0); dummy.scale.set(sx, sy, sx); dummy.updateMatrix();
+        trunks.setMatrixAt(placed, dummy.matrix);
+        crowns.setMatrixAt(placed, dummy.matrix);
+        crowns.setColorAt(placed, color.setRGB(0.84 + rand() * 0.24, 0.92 + rand() * 0.14, 0.76 + rand() * 0.16));
+        placed++;
+      }
+      trunks.count = crowns.count = placed;
+      trunks.instanceMatrix.needsUpdate = crowns.instanceMatrix.needsUpdate = true;
+      if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
+      trunks.castShadow = crowns.castShadow = !!shadowsEnabled;
+      trunks.receiveShadow = crowns.receiveShadow = true;
+      trunks.computeBoundingSphere(); crowns.computeBoundingSphere();
+
+      const shrubParts = [
+        new THREE.PlaneGeometry(1.85, 1.25).translate(0, 0.55, 0),
+        new THREE.PlaneGeometry(1.85, 1.25).rotateY(Math.PI / 3).translate(0, 0.55, 0),
+        new THREE.PlaneGeometry(1.85, 1.25).rotateY(-Math.PI / 3).translate(0, 0.55, 0),
+      ];
+      const shrubGeo = bakeCanopyAO(mergeList(shrubParts), 0.5, 0.0, 1.25, 0.68, 0.34);
+      const shrubs = new THREE.InstancedMesh(shrubGeo, foliageMat, sCnt);
+      shrubs.customDepthMaterial = foliageDepthMat;
+      let sPlaced = 0;
+      for (let tr = 0; sPlaced < sCnt && tr < sCnt * 20; tr++) {
+        const s = samples[Math.floor(rand() * sampleCount)], sd = rand() > 0.5 ? 1 : -1, d = wallOffset + 3.0 + Math.pow(rand(), 1.4) * 26;
+        const tx = s.pos.x + s.right.x * sd * d + (rand() - 0.5) * 10, tz = s.pos.z + s.right.z * sd * d + (rand() - 0.5) * 10;
+        const th = terrainHeight(tx, tz);
+        if (th < -0.3 || Math.abs(track.project({ x: tx, y: 0, z: tz }, -1).lateral) < wallOffset + 2.8) continue;
+        if (isBlockedByProps(tx, tz, 0.55, 1.5, 2.5)) continue;
+        const sc = 0.75 + rand() * 0.70;
+        dummy.position.set(tx, th - 0.15, tz); dummy.rotation.set(0, rand() * Math.PI * 2, 0); dummy.scale.set(sc * (0.9 + rand() * 0.3), sc * (0.85 + rand() * 0.25), sc * (0.9 + rand() * 0.3)); dummy.updateMatrix();
+        shrubs.setMatrixAt(sPlaced, dummy.matrix);
+        shrubs.setColorAt(sPlaced, color.setRGB(0.84 + rand() * 0.20, 0.90 + rand() * 0.14, 0.74 + rand() * 0.16));
+        sPlaced++;
+      }
+      shrubs.count = sPlaced; shrubs.instanceMatrix.needsUpdate = true;
+      if (shrubs.instanceColor) shrubs.instanceColor.needsUpdate = true;
+      shrubs.castShadow = !!shadowsEnabled; shrubs.receiveShadow = true;
+      shrubs.computeBoundingSphere();
+
+      shadowCasters.push(trunks, crowns, shrubs);
+      group.add(trunks, crowns, shrubs, buildMountainRangeMesh(bounds, def.theme));
     }
-    trunks.count = crowns.count = placed; trunks.instanceMatrix.needsUpdate = crowns.instanceMatrix.needsUpdate = true;
-    if (crowns.instanceColor) crowns.instanceColor.needsUpdate = true;
-    group.add(trunks, crowns, buildMountainRangeMesh(bounds, def.theme));
+
+    // Single-InstancedMesh 3D roadside grass tufts (~2,000 tufts on high/ultra, 68% on mobile medium, 65m fade/cull)
+    if (textures.grassTuftColor) {
+      const tuftRatio = density >= 0.85 ? 1.0 : density >= 0.50 ? 0.68 : 0.40;
+      const tuftTarget = Math.max(120, Math.floor(2000 * tuftRatio));
+      const tuftCards = [
+        new THREE.PlaneGeometry(1.05, 0.54).rotateX(0.14).translate(0, 0.22, 0),
+        new THREE.PlaneGeometry(1.05, 0.54).rotateX(-0.12).rotateY(Math.PI / 3).translate(0, 0.22, 0),
+        new THREE.PlaneGeometry(1.05, 0.54).rotateX(0.10).rotateY(-Math.PI / 3).translate(0, 0.22, 0),
+      ];
+      const tuftGeo = mergeList(tuftCards);
+      const tPos = tuftGeo.attributes.position, tNorm = tuftGeo.attributes.normal;
+      const tCols = new Float32Array(tPos.count * 3);
+      for (let i = 0; i < tPos.count; i++) {
+        tNorm.setXYZ(i, 0, 1, 0);
+        const h01 = Math.max(0, Math.min(1, (tPos.getY(i) + 0.05) / 0.52));
+        const ao = 0.90 + 0.22 * h01;
+        tCols[i * 3] = ao * (1.00 + 0.06 * h01);
+        tCols[i * 3 + 1] = ao;
+        tCols[i * 3 + 2] = ao * (0.94 - 0.04 * h01);
+      }
+      tuftGeo.setAttribute('color', new THREE.BufferAttribute(tCols, 3));
+
+      const tuftMat = new THREE.MeshStandardMaterial({
+        map: textures.grassTuftColor,
+        alphaTest: 0.36,
+        side: THREE.DoubleSide,
+        roughness: 0.84,
+        metalness: 0.0,
+        envMapIntensity: 0.26,
+        vertexColors: true,
+      });
+      tuftMat.customProgramCacheKey = () => 'apex_grass_tuft_65m_v2';
+      tuftMat.onBeforeCompile = (shader) => {
+        shader.vertexShader = shader.vertexShader.replace(
+          '#include <project_vertex>',
+          `#ifdef USE_INSTANCING
+  vec3 tuftOrigin = ( modelMatrix * instanceMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).xyz;
+#else
+  vec3 tuftOrigin = ( modelMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).xyz;
+#endif
+  float tuftFade = 1.0 - smoothstep( 48.0, 65.0, length( cameraPosition - tuftOrigin ) );
+  transformed *= tuftFade;
+  #include <project_vertex>`
+        );
+        // Keep terrain-aligned upward normal on both front and back faces of DoubleSide grass cards
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <normal_fragment_begin>',
+          '#include <normal_fragment_begin>\nnormal = normalize( vNormal );'
+        );
+      };
+
+      const tufts = new THREE.InstancedMesh(tuftGeo, tuftMat, tuftTarget);
+      const rOut = halfWidth + (track.runoff || 3.5);
+      const minSea = (def.seaLevel ?? -3.2) + 0.45;
+      const upAxis = new THREE.Vector3(0, 1, 0);
+      const qAlign = new THREE.Quaternion(), qYaw = new THREE.Quaternion();
+      let tPlaced = 0;
+      for (let tr = 0; tPlaced < tuftTarget && tr < tuftTarget * 10; tr++) {
+        const si = Math.floor(rand() * sampleCount), s = samples[si];
+        const sd = rand() > 0.5 ? 1 : -1;
+        // 80% concentrated in the visible roadside grass verge [rOut+0.42 .. wallOffset-0.55], 20% just outside guardrail
+        const outerBand = rand() > 0.80;
+        const innerSpan = Math.max(0.8, wallOffset - 0.55 - (rOut + 0.42));
+        const d = outerBand
+          ? wallOffset + 0.85 + Math.pow(rand(), 1.35) * 6.0
+          : rOut + 0.42 + Math.pow(rand(), 1.25) * innerSpan;
+        const jitterS = (rand() - 0.5) * ds * 1.4;
+        const tx = s.pos.x + s.right.x * sd * d + s.tangent.x * jitterS;
+        const tz = s.pos.z + s.right.z * sd * d + s.tangent.z * jitterS;
+        const proj = track.project({ x: tx, y: 0, z: tz }, si);
+        const absLat = Math.abs(proj.lateral);
+        // Strictly outside road, curbs, and gravel runoff, and clear of guardrail wall
+        if (absLat < rOut + 0.40 || Math.abs(absLat - wallOffset) < 0.52) continue;
+        if (outerBand && inBuildingZone(tx, tz, 2.0)) continue;
+        const gnd = track.getGroundAt(tx, tz, proj.index);
+        if (gnd.height < minSea || gnd.surface !== 'grass') continue;
+
+        qAlign.setFromUnitVectors(upAxis, gnd.normal);
+        qYaw.setFromAxisAngle(upAxis, rand() * Math.PI * 2);
+        dummy.quaternion.multiplyQuaternions(qAlign, qYaw);
+        dummy.position.set(tx, gnd.height, tz);
+        const sc = 0.82 + rand() * 0.56;
+        dummy.scale.set(sc * (0.90 + rand() * 0.24), sc * (0.82 + rand() * 0.36), sc * (0.90 + rand() * 0.24));
+        dummy.updateMatrix();
+        tufts.setMatrixAt(tPlaced, dummy.matrix);
+        const warm = rand();
+        tufts.setColorAt(
+          tPlaced,
+          color.setRGB(0.88 + warm * 0.18, 0.90 + warm * 0.12, 0.76 + warm * 0.14)
+        );
+        tPlaced++;
+      }
+      tufts.count = tPlaced;
+      tufts.instanceMatrix.needsUpdate = true;
+      if (tufts.instanceColor) tufts.instanceColor.needsUpdate = true;
+      tufts.castShadow = false;
+      tufts.receiveShadow = true;
+      tufts.name = 'roadside_grass_tufts';
+      tufts.computeBoundingSphere();
+      group.add(tufts);
+    }
+  }
+
+  function setShadows(enabled) {
+    const on = !!enabled;
+    for (const m of shadowCasters) m.castShadow = on;
   }
 
   function setNightMode(night) {
@@ -346,5 +623,5 @@ export function buildScenery(track, textures, density = 1.0, isNight = false) {
     pos.needsUpdate = true;
   }
 
-  return { group, setNightMode, setStartLights, update };
+  return { group, setNightMode, setStartLights, setShadows, update };
 }

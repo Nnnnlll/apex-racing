@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 const DEG2RAD = Math.PI / 180, WORLD_UP = new THREE.Vector3(0, 1, 0);
-export const SURFACE_MU = { asphalt: 1.0, curb: 0.95, runoff: 0.90, grass: 0.80 };
+export const SURFACE_MU = { asphalt: 1.0, curb: 0.95, runoff: 0.90, grass: 0.84 };
 
 function hash2(ix, iz) {
   let n = ix * 374761393 + iz * 668265263;
@@ -105,9 +105,52 @@ export function createTrackData(def) {
   }
 
   const halfWidth = def.width * 0.5, runoff = def.runoff ?? 3.0;
-  const wallOffset = halfWidth + runoff + (def.wallExtra ?? 10);
+  const rOut = halfWidth + runoff, curbW = 1.25, slopeW = 4.8;
+  const maxB = rOut + 6.0;
+  const wallOffset = rOut + (def.wallExtra ?? 10);
   const center = new THREE.Vector3((minX + maxX) * 0.5, 0, (minZ + maxZ) * 0.5);
   const _nearestRes = { index: 0, distSq: 0 };
+
+  function getCrossSectionOffset(absLat, hasCurb, s = 0) {
+    if (absLat <= halfWidth) return 0;
+    if (hasCurb && absLat <= halfWidth + curbW) {
+      const u = (absLat - halfWidth) / curbW;
+      const crown = 0.048 + 0.008 * Math.sin(s * 3.8);
+      if (u < 0.22) return crown * smoothstep(0, 0.22, u);
+      if (u <= 0.82) return crown;
+      const t = smoothstep(0.82, 1.0, u);
+      return crown * (1 - t) - 0.018 * t;
+    }
+    if (absLat <= rOut) {
+      const u = (absLat - halfWidth) / Math.max(0.01, runoff);
+      return -0.012 - 0.028 * u;
+    }
+    if (absLat <= rOut + slopeW) {
+      return -0.04 - 0.24 * smoothstep(rOut, rOut + slopeW, absLat);
+    }
+    return -0.28;
+  }
+
+  function getCrossSectionNormalTilt(absLat, hasCurb) {
+    if (absLat <= halfWidth) return 0;
+    let slope = 0;
+    if (hasCurb && absLat <= halfWidth + curbW) {
+      const u = (absLat - halfWidth) / curbW;
+      if (u < 0.22) {
+        const t = u / 0.22;
+        slope = (0.048 * 6 * t * (1 - t)) / (0.22 * curbW);
+      } else if (u > 0.82) {
+        const t = (u - 0.82) / 0.18;
+        slope = (-(0.048 + 0.018) * 6 * t * (1 - t)) / (0.18 * curbW);
+      }
+    } else if (absLat <= rOut) {
+      slope = -0.028 / Math.max(0.01, runoff);
+    } else if (absLat <= rOut + slopeW) {
+      const t = (absLat - rOut) / slopeW;
+      slope = (-0.24 * 6 * t * (1 - t)) / slopeW;
+    }
+    return Math.max(-0.14, Math.min(0.14, slope));
+  }
 
   function findNearestGlobal(x, z) {
     const cx = Math.floor(x / cellSize), cz = Math.floor(z / cellSize);
@@ -161,13 +204,17 @@ export function createTrackData(def) {
   function terrainHeight(x, z) {
     const res = findNearestGlobal(x, z), smp = samples[res.index], dist = Math.sqrt(res.distSq);
     const lat = (x - smp.pos.x) * smp.right.x + (z - smp.pos.z) * smp.right.z;
-    const maxB = halfWidth + runoff + 6.0;
-    const roadH = smp.pos.y + smp.right.y * Math.max(-maxB, Math.min(maxB, lat)) - 0.32;
-    const blend0 = halfWidth + runoff + 10.0, t = smoothstep(blend0, blend0 + 82, Math.max(dist, Math.abs(lat)));
-    return roadH * (1 - t) + noiseHeight(x, z) * t;
+    const clampedLat = Math.max(-maxB, Math.min(maxB, lat));
+    const roadH = smp.pos.y + smp.right.y * clampedLat - 0.30;
+    const d = Math.max(dist, Math.abs(lat));
+    const farT = smoothstep(wallOffset + 1.5, wallOffset + 85, d);
+    const normalH = roadH * (1 - farT) + noiseHeight(x, z) * farT;
+    const recess = 1 - smoothstep(wallOffset + 1.5, wallOffset + 5.5, d);
+    const bankClear = Math.abs(smp.right.y) * Math.max(0, maxB - Math.abs(lat));
+    return normalH - (0.85 + bankClear) * recess;
   }
 
-  const _tmpNormal = new THREE.Vector3(), _projNormal = new THREE.Vector3();
+  const _tmpNormal = new THREE.Vector3(), _projNormal = new THREE.Vector3(), _projRight = new THREE.Vector3();
   const _projScratch = { index: 0, s: 0, lateral: 0, surface: 'asphalt', height: 0, normal: _projNormal, sample: null };
 
   function terrainNormal(x, z, out = _tmpNormal) {
@@ -186,26 +233,71 @@ export function createTrackData(def) {
     const tB = Math.max(0, Math.min(1, ((x - pC.x) * bx + (z - pC.z) * bz) / (bx * bx + bz * bz || 1)));
     const usePrev = ((x - (pP.x + ax * tA)) ** 2 + (z - (pP.z + az * tA)) ** 2) < ((x - (pC.x + bx * tB)) ** 2 + (z - (pC.z + bz * tB)) ** 2);
 
-    const i0 = usePrev ? prevIdx : idx, i1 = usePrev ? idx : nextIdx, frac = usePrev ? tA : tB;
-    const s0 = samples[i0], s1 = samples[i1];
-    const cx = s0.pos.x + (s1.pos.x - s0.pos.x) * frac, cy = s0.pos.y + (s1.pos.y - s0.pos.y) * frac, cz = s0.pos.z + (s1.pos.z - s0.pos.z) * frac;
-    const rx = s0.right.x + (s1.right.x - s0.right.x) * frac, ry = s0.right.y + (s1.right.y - s0.right.y) * frac, rz = s0.right.z + (s1.right.z - s0.right.z) * frac;
+    let i0 = usePrev ? prevIdx : idx, i1 = usePrev ? idx : nextIdx, frac = usePrev ? tA : tB;
+    let s0 = samples[i0], s1 = samples[i1];
+    let cx = s0.pos.x + (s1.pos.x - s0.pos.x) * frac, cy = s0.pos.y + (s1.pos.y - s0.pos.y) * frac, cz = s0.pos.z + (s1.pos.z - s0.pos.z) * frac;
+    let rx = s0.right.x + (s1.right.x - s0.right.x) * frac, ry = s0.right.y + (s1.right.y - s0.right.y) * frac, rz = s0.right.z + (s1.right.z - s0.right.z) * frac;
+    let lateral = ((x - cx) * rx + (z - cz) * rz) / (rx * rx + rz * rz || 1), absLat = Math.abs(lateral);
 
-    const lateral = ((x - cx) * rx + (z - cz) * rz) / (rx * rx + rz * rz || 1), absLat = Math.abs(lateral);
-    const hasCurb = lateral < 0 ? smp.curbLeft : smp.curbRight;
-    const surface = absLat <= halfWidth ? 'asphalt' : hasCurb && absLat <= halfWidth + 1.25 ? 'curb' : absLat <= halfWidth + runoff ? 'runoff' : 'grass';
+    // Outside asphalt/curb, transition smoothly to C0 cross-section ray-bracket projection to eliminate inside-curve chord sawtooth on steep banked verges
+    if (absLat > halfWidth + 1.5) {
+      const planeDist = (k) => { const sp = samples[k]; return (x - sp.pos.x) * sp.right.z - (z - sp.pos.z) * sp.right.x; };
+      const dC = planeDist(idx);
+      let rI0 = i0, rI1 = i1, rFrac = frac;
+      if (dC >= -1e-6) {
+        let cur = idx, d0 = dC;
+        for (let step = 0; step < 4; step++) {
+          const nxt = (cur + 1) % sampleCount, d1 = planeDist(nxt);
+          if (d1 <= 0 || step === 3) { rI0 = cur; rI1 = nxt; rFrac = d0 - d1 > 1e-4 ? Math.max(0, Math.min(1, d0 / (d0 - d1))) : 0; break; }
+          cur = nxt; d0 = d1;
+        }
+      } else {
+        let cur = idx, d1 = dC;
+        for (let step = 0; step < 4; step++) {
+          const prv = (cur - 1 + sampleCount) % sampleCount, d0 = planeDist(prv);
+          if (d0 >= 0 || step === 3) { rI0 = prv; rI1 = cur; rFrac = d0 - d1 > 1e-4 ? Math.max(0, Math.min(1, d0 / (d0 - d1))) : 1; break; }
+          cur = prv; d1 = d0;
+        }
+      }
+      const wRay = smoothstep(halfWidth + 1.5, rOut, absLat);
+      if (wRay >= 1) {
+        i0 = rI0; i1 = rI1; frac = rFrac; s0 = samples[i0]; s1 = samples[i1];
+        cx = s0.pos.x + (s1.pos.x - s0.pos.x) * frac; cy = s0.pos.y + (s1.pos.y - s0.pos.y) * frac; cz = s0.pos.z + (s1.pos.z - s0.pos.z) * frac;
+        rx = s0.right.x + (s1.right.x - s0.right.x) * frac; ry = s0.right.y + (s1.right.y - s0.right.y) * frac; rz = s0.right.z + (s1.right.z - s0.right.z) * frac;
+        lateral = ((x - cx) * rx + (z - cz) * rz) / (rx * rx + rz * rz || 1); absLat = Math.abs(lateral);
+      } else if (wRay > 0) {
+        const rs0 = samples[rI0], rs1 = samples[rI1];
+        const rcx = rs0.pos.x + (rs1.pos.x - rs0.pos.x) * rFrac, rcy = rs0.pos.y + (rs1.pos.y - rs0.pos.y) * rFrac, rcz = rs0.pos.z + (rs1.pos.z - rs0.pos.z) * rFrac;
+        const rrx = rs0.right.x + (rs1.right.x - rs0.right.x) * rFrac, rry = rs0.right.y + (rs1.right.y - rs0.right.y) * rFrac, rrz = rs0.right.z + (rs1.right.z - rs0.right.z) * rFrac;
+        cx += (rcx - cx) * wRay; cy += (rcy - cy) * wRay; cz += (rcz - cz) * wRay;
+        rx += (rrx - rx) * wRay; ry += (rry - ry) * wRay; rz += (rrz - rz) * wRay;
+        lateral = ((x - cx) * rx + (z - cz) * rz) / (rx * rx + rz * rz || 1); absLat = Math.abs(lateral);
+      }
+    }
+
+    const hasCurb = lateral < 0 ? s0.curbLeft : s0.curbRight;
+    const surface = absLat <= halfWidth ? 'asphalt' : hasCurb && absLat <= halfWidth + curbW ? 'curb' : absLat <= rOut ? 'runoff' : 'grass';
 
     let s = (i0 + frac) * ds;
     if (s < 0) s += totalLength; else if (s >= totalLength) s -= totalLength;
 
+    const clampedLat = Math.max(-maxB, Math.min(maxB, lateral));
+    const dy = getCrossSectionOffset(absLat, hasCurb, s);
+    const shoulderH = cy + ry * clampedLat + dy;
+    let height = shoulderH;
+    const farT = absLat > wallOffset + 1.5 ? smoothstep(wallOffset + 1.5, wallOffset + 85, absLat) : 0;
+    if (farT > 0) height = shoulderH * (1 - farT) + noiseHeight(x, z) * farT;
+
     const normal = outNormal || _projNormal;
-    let height;
-    if (surface !== 'grass') {
-      height = cy + ry * lateral + (surface === 'curb' ? 0.035 + 0.015 * Math.sin(s * 3.5) : 0);
-      normal.lerpVectors(s0.normal, s1.normal, frac).normalize();
-    } else {
-      height = terrainHeight(x, z); terrainNormal(x, z, normal);
-    }
+    normal.lerpVectors(s0.normal, s1.normal, frac).normalize();
+    _projRight.set(rx, ry, rz).normalize();
+    const tilt = getCrossSectionNormalTilt(absLat, hasCurb);
+    const dLat = (lateral >= 0 ? 1 : -1) * tilt;
+    const unbankT = absLat > maxB - 0.4 ? smoothstep(maxB - 0.4, maxB + 0.6, absLat) : 0;
+    const latShift = -dLat + ry * unbankT;
+    if (latShift !== 0) normal.addScaledVector(_projRight, latShift).normalize();
+    if (farT > 0) normal.lerp(terrainNormal(x, z), farT).normalize();
+
     _projScratch.index = idx; _projScratch.s = s; _projScratch.lateral = lateral;
     _projScratch.surface = surface; _projScratch.height = height; _projScratch.normal = normal; _projScratch.sample = smp;
     return _projScratch;
@@ -259,6 +351,7 @@ export function createTrackData(def) {
   return {
     def, curve, samples, sampleCount, ds, totalLength, halfWidth, runoff, wallOffset,
     bounds: { minX, maxX, minZ, maxZ, minY, maxY, center },
+    getCrossSectionOffset, getCrossSectionNormalTilt,
     terrainHeight, terrainNormal, project, getGroundAt, getSampleAtS, getStartGridSlot, getUpcomingCorner,
   };
 }

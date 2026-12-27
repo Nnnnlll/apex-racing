@@ -35,14 +35,14 @@ export class SkidmarkSystem {
       uniforms: {
         uHasMap: { value: skidTexture ? 1.0 : 0.0 },
         uMap: { value: skidTexture },
-        uColor: { value: new THREE.Color(0x0c0d10) },
+        uColor: { value: new THREE.Color(0x060709) },
       },
       vertexShader: `attribute float aAlpha; varying float vAlpha; varying vec2 vUv;
         void main() { vAlpha = aAlpha; vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
       fragmentShader: `uniform float uHasMap; uniform sampler2D uMap; uniform vec3 uColor;
         varying float vAlpha; varying vec2 vUv;
         void main() { if (vAlpha <= 0.005) discard;
-          float edge = smoothstep(0.0, 0.25, vUv.x) * smoothstep(1.0, 0.75, vUv.x);
+          float edge = smoothstep(0.0, 0.18, vUv.x) * smoothstep(1.0, 0.82, vUv.x);
           float texA = uHasMap > 0.5 ? texture2D(uMap, vUv).a : 1.0;
           gl_FragColor = vec4(uColor, vAlpha * edge * texA); }`,
     });
@@ -54,10 +54,10 @@ export class SkidmarkSystem {
   }
 
   addWheelMark(key, point, normal, slip, surface = 'asphalt') {
-    const thresh = surface === 'grass' ? 0.5 : 0.78;
+    const thresh = surface === 'grass' ? 0.5 : 0.62;
     if (slip < thresh || !point) { this.prevPoints.delete(key); return; }
 
-    const cy = point.y + 0.03;
+    const cy = point.y + 0.036;
     const prev = this.prevPoints.get(key);
     if (!prev) {
       this.prevPoints.set(key, { x: point.x, y: cy, z: point.z });
@@ -70,7 +70,7 @@ export class SkidmarkSystem {
     if (dist > 6.0) { prev.x = point.x; prev.y = cy; prev.z = point.z; return; }
 
     this._dir.set(dx, dy, dz).divideScalar(dist);
-    this._side.crossVectors(this._dir, normal).normalize().multiplyScalar(0.145);
+    this._side.crossVectors(this._dir, normal).normalize().multiplyScalar(0.165);
 
     const seg = this.cursor;
     this.cursor = (this.cursor + 1) % MAX_SEGMENTS;
@@ -83,7 +83,7 @@ export class SkidmarkSystem {
     posArr[p + 6] = point.x - sx; posArr[p + 7] = cy - sy; posArr[p + 8] = point.z - sz;
     posArr[p + 9] = point.x + sx; posArr[p + 10] = cy + sy; posArr[p + 11] = point.z + sz;
 
-    const a = Math.min(0.68, (slip - thresh) * 0.65 + 0.14);
+    const a = Math.min(0.86, (slip - thresh) * 0.82 + 0.26);
     const av = seg * 4;
     alphaArr[av] = alphaArr[av + 1] = alphaArr[av + 2] = alphaArr[av + 3] = a;
     prev.x = point.x; prev.y = cy; prev.z = point.z;

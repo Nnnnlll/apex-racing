@@ -31,7 +31,9 @@ export class UIScreens {
 
   _mountOrientationGuard() {
     if (typeof document === 'undefined') return;
+    this._orientCleanup?.();
     this.container.querySelector('#orientation-guard')?.remove();
+    this.container.querySelector('#orientation-toast')?.remove();
     const g = document.createElement('div');
     g.id = 'orientation-guard';
     g.className = 'orientation-guard';
@@ -48,12 +50,54 @@ export class UIScreens {
       </div></div>`;
     this.container.appendChild(g);
     this.orientationGuard = g;
+
+    const toast = document.createElement('div');
+    toast.id = 'orientation-toast';
+    toast.className = 'orientation-toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    this.container.appendChild(toast);
+
+    let toastTimer = null;
+    const hideToast = () => {
+      if (toastTimer !== null) { clearTimeout(toastTimer); toastTimer = null; }
+      toast.classList.remove('visible');
+    };
+    const showOrientToast = (msg) => {
+      toast.textContent = msg;
+      toast.classList.add('visible');
+      if (toastTimer !== null) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.classList.remove('visible'); toastTimer = null; }, 3600);
+    };
+    const onResize = () => { if (window.innerWidth > window.innerHeight) hideToast(); };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    this._orientCleanup = () => {
+      hideToast();
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+
     g.querySelector('#btn-orient-landscape').onclick = this._click(async () => {
+      const el = document.documentElement;
+      if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+        try {
+          const req = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
+          if (req) await Promise.resolve(req.call(el));
+        } catch { /* unsupported */ }
+      }
       try {
-        const el = document.documentElement;
-        if (!document.fullscreenElement) await (el.requestFullscreen?.() || el.webkitRequestFullscreen?.());
-        await screen.orientation?.lock?.('landscape');
-      } catch { /* unsupported */ }
+        await Promise.resolve(screen.orientation?.lock?.('landscape'));
+      } catch {
+        try {
+          await Promise.resolve(screen.orientation?.lock?.('landscape-primary'));
+        } catch { /* unsupported */ }
+      }
+      await new Promise((r) => setTimeout(r, 180));
+      if (window.innerWidth <= window.innerHeight) {
+        g.classList.add('dismissed');
+        showOrientToast('当前浏览器不支持自动旋转，请关闭竖屏锁定并横置手机');
+      }
     });
     g.querySelector('#btn-orient-dismiss').onclick = this._click(() => g.classList.add('dismissed'));
   }
@@ -98,7 +142,7 @@ export class UIScreens {
           <div class="menu-secondary-group">
             <button id="btn-open-car" class="menu-btn menu-btn-compact"><span class="menu-btn-title">车库展厅</span><span class="menu-btn-meta">${car.name}</span></button>
             <button id="btn-open-track" class="menu-btn menu-btn-compact"><span class="menu-btn-title">选择赛道</span><span class="menu-btn-meta">${track.name}</span></button>
-            <button id="btn-open-settings" class="menu-btn menu-btn-compact"><span class="menu-btn-title">系统设置</span><span class="menu-btn-meta">${QUALITY_PRESETS[s.quality]?.label || '高'}画质</span></button>
+            <button id="btn-open-settings" class="menu-btn menu-btn-compact"><span class="menu-btn-title">系统设置</span><span class="menu-btn-meta">${s.quality === 'auto' ? `自动(${QUALITY_PRESETS[s._activeQuality]?.label || '高'})` : `${QUALITY_PRESETS[s.quality]?.label || '高'}画质`} · ${s.maxFps || 60}FPS</span></button>
           </div>
           <div class="menu-mini-links"><button id="btn-open-controls" class="btn-link">操作说明</button><button id="btn-open-credits" class="btn-link">制作人员</button></div>
         </nav>
@@ -250,8 +294,10 @@ export class UIScreens {
     const a = s.assists;
     const sens = Number.isFinite(Number(s.touchSteerSensitivity)) ? Number(s.touchSteerSensitivity) : 1.0;
     const opPct = Math.round((s?.touchLayout?.opacity ?? 0.55) * 100);
+    const qItems = [['auto', '自动'], ...Object.entries(QUALITY_PRESETS).map(([k, v]) => [k, v.label])];
     const rows = [
-      ['画质预设', 'set-quality', Object.entries(QUALITY_PRESETS).map(([k, v]) => [k, v.label]), s.quality, 'q', 'quality'],
+      ['画质预设', 'set-quality', qItems, s.quality || 'auto', 'q', 'quality'],
+      ['帧率上限', 'set-fps', [['30', '30'], ['60', '60'], ['90', '90'], ['120', '120']], String(s.maxFps || 60), 'fps', 'maxFps'],
       ['默认视角', 'set-cam', [['chase', '追尾'], ['hood', '车头盖'], ['bumper', '保险杠'], ['cockpit', '座舱']], s.camera, 'cam', 'camera'],
       ['AI 难度', 'set-ai', AI_LEVELS, s.aiDifficulty || 'pro', 'sai', 'aiDifficulty'],
       ['车速单位', 'set-unit', [['kmh', 'km/h'], ['mph', 'mph']], s.units, 'unit', 'units'],
@@ -268,9 +314,11 @@ export class UIScreens {
         <div class="setting-row setting-row-layout"><span>触控按键布局 <em class="setting-sub">透明度 ${opPct}%</em></span><button type="button" id="btn-settings-layout" class="btn btn-sm">进入拖拽编辑 →</button></div>
         <div class="setting-row"><span>主音量 (<span id="val-master">${Math.round(s.masterVolume * 100)}%</span>)</span><input id="slider-master" class="slider" type="range" min="0" max="1" step="0.01" value="${s.masterVolume}" /></div>
         <div class="setting-row"><span>音效音量 (<span id="val-sfx">${Math.round(s.sfxVolume * 100)}%</span>)</span><input id="slider-sfx" class="slider" type="range" min="0" max="1" step="0.01" value="${s.sfxVolume}" /></div>
-        <div class="setting-section-title">驾驶辅助</div>
+        <div class="setting-section-title">驾驶辅助与显示</div>
         <div class="assists-grid">${[['abs', 'ABS 防抱死'], ['tcs', 'TCS 牵引力'], ['esc', 'ESC 稳定'], ['autoShift', '自动变速箱'], ['steerAssist', '转向辅助']]
-          .map(([k, l]) => `<label class="toggle-row"><span>${l}</span><input id="chk-${k}" type="checkbox" ${a[k] ? 'checked' : ''} data-assist="${k}" /></label>`).join('')}</div>
+          .map(([k, l]) => `<label class="toggle-row"><span>${l}</span><input id="chk-${k}" type="checkbox" ${a[k] ? 'checked' : ''} data-assist="${k}" /></label>`).join('')}
+          <label class="toggle-row"><span>显示帧率</span><input id="chk-show-fps" type="checkbox" ${s.showFps ? 'checked' : ''} /></label>
+        </div>
       </div></div></div>`;
 
     this._on('#btn-settings-close', onClose);
@@ -296,6 +344,8 @@ export class UIScreens {
       el.oninput = () => { const v = parseFloat(el.value); this.root.querySelector(lbl).textContent = `${Math.round(v * 100)}%`; this.cb.onSettingsChange({ [key]: v }); };
     }
     this.root.querySelectorAll('[data-assist]').forEach((c) => { c.onchange = () => this.cb.onSettingsChange({ assists: { [c.dataset.assist]: c.checked } }); });
+    const fpsChk = this.root.querySelector('#chk-show-fps');
+    if (fpsChk) fpsChk.onchange = () => this.cb.onSettingsChange({ showFps: fpsChk.checked });
   }
 
   showResults(rm) {

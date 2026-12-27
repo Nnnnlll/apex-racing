@@ -48,7 +48,7 @@ export function buildRacingLine(track) {
 export function computeSpeedProfile(racingLine, track, skill = 1.0, grip = 1.0, clA = 0.8, mass = 1480) {
   const { lineCurvature, ds, sampleCount } = racingLine, { samples } = track;
   const vmax = new Float32Array(sampleCount);
-  const baseMu = Math.min(0.84 * grip, 0.89) * (track.isRain ? 0.75 : 1.0);
+  const baseMu = Math.min(0.89 * grip, 0.95) * (track.isRain ? 0.75 : 1.0);
   const cornerSkill = Math.sqrt(Math.max(0.5, skill)), topSpeed = 92 * (0.92 + skill * 0.12);
 
   for (let i = 0; i < sampleCount; i++) {
@@ -58,7 +58,7 @@ export function computeSpeedProfile(racingLine, track, skill = 1.0, grip = 1.0, 
     const dfFactor = (0.5 * 1.225 * clA * v0 * v0) / (mass * GRAVITY);
     vmax[i] = clamp(Math.sqrt((baseMu * GRAVITY * (1 + dfFactor * 0.75)) / k) * cornerSkill, 12, topSpeed);
   }
-  const brakeDecel = 8.0 * skill * (track.isRain ? 0.72 : 1.0);
+  const brakeDecel = 9.2 * skill * (track.isRain ? 0.72 : 1.0);
   for (let pass = 0; pass < 2; pass++) {
     for (let i = sampleCount - 1; i >= 0; i--) {
       const nIdx = (i + 1) % sampleCount;

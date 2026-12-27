@@ -1,5 +1,5 @@
 export const FIXED_DT = 1 / 240;
-export const MAX_SUBSTEPS = 8;
+export const MAX_SUBSTEPS = 10;
 
 export class GameLoop {
   constructor(onFixedStep, onRender) {
@@ -9,14 +9,25 @@ export class GameLoop {
     this.rafId = this.lastTime = this.accumulator = this.elapsed = this.frameCount = 0;
     this.fps = 60;
     this.frameMs = 16.6;
+    this.maxFps = 60;
+    this._minFrameMs = 1000 / 60;
+    this._lastRenderTime = 0;
     this._fpsTimer = this._fpsFrames = 0;
     this._tick = this._tick.bind(this);
+  }
+
+  setMaxFps(fps) {
+    const n = Number(fps);
+    this.maxFps = Number.isFinite(n) && n >= 24 ? Math.min(240, n) : 60;
+    this._minFrameMs = 1000 / this.maxFps;
   }
 
   start() {
     if (this.running) return;
     this.running = true;
-    this.lastTime = performance.now();
+    const now = performance.now();
+    this.lastTime = now;
+    this._lastRenderTime = 0;
     this.accumulator = 0;
     this.rafId = requestAnimationFrame(this._tick);
   }
@@ -30,8 +41,10 @@ export class GameLoop {
   _tick(now) {
     if (!this.running) return;
     this.rafId = requestAnimationFrame(this._tick);
+    if (this._lastRenderTime > 0 && now - this._lastRenderTime < this._minFrameMs - 1.5) return;
     const rawDt = (now - this.lastTime) * 0.001;
     this.lastTime = now;
+    this._lastRenderTime = now;
     const dt = Math.min(Math.max(rawDt, 0), 0.1);
     this.frameMs = this.frameMs * 0.9 + rawDt * 100;
     this._fpsTimer += rawDt;

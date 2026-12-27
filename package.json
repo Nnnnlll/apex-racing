@@ -8,7 +8,8 @@
     "dev": "vite --host 0.0.0.0 --port 5173",
     "build": "vite build",
     "test:physics": "node scripts/physicsTest.mjs",
-    "check:tracks": "node scripts/trackCheck.mjs"
+    "check:tracks": "node scripts/trackCheck.mjs",
+    "pack:offline": "node scripts/packOffline.mjs"
   },
   "keywords": [],
   "type": "module",
