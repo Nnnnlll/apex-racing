@@ -247,6 +247,20 @@ export class AudioEngine {
     if (this._ready()) this._masterGain.gain.setTargetAtTime(this._muted ? 0 : this._masterVolume, this._ctx.currentTime, 0.025);
   }
 
+  silenceDriving() {
+    if (!this._ready()) return;
+    const now = this._ctx.currentTime;
+    const gains = [
+      this._engGain, this._engNoiseGain, this._whineGain, this._ersGain,
+      this._squealGain, this._grassGain, this._windGain, this._sprayGain,
+      this._scrapeGain, this._curbGain, this._aiGain,
+    ];
+    for (const g of gains) g?.gain?.setTargetAtTime(0, now, 0.04);
+    this._rainGain?.gain?.setTargetAtTime(0, now, 0.08);
+    this._prevThrottle = 0;
+    this._turboSpool = 0;
+  }
+
   updateCar(tel, surface = 'asphalt', dt = 1 / 60, extra = {}) {
     if (!this._ready() || !tel) return;
     if (extra && extra.cameraMode && extra.cameraMode !== this._cameraMode) this.setCameraMode(extra.cameraMode);
@@ -279,8 +293,11 @@ export class AudioEngine {
       this._engFilter.Q.setTargetAtTime(prof.baseQ + throttle * 0.22 + rpmNorm * 0.12, now, 0.045);
       this._engFilter2.frequency.setTargetAtTime(clamp(lpFreq * 1.15, 180, Math.min(prof.maxLp + 200, nyq)), now, 0.03);
       this._engFilter2.Q.setTargetAtTime(0.60, now, 0.045);
-      this._engNoiseFilter.frequency.setTargetAtTime(clamp(150 + rpmNorm * 260 + throttle * 75, 120, 520), now, 0.04);
-      this._engNoiseGain.gain.setTargetAtTime((0.015 + throttle * 0.055) * (0.4 + 0.6 * rpmNorm), now, 0.04);
+      // Strictly speed-dependent airflow/intake texture: ZERO static rustling/hiss at idle or crawl
+      const speedAir = speed > 1.2 ? clamp((speed - 1.2) / 36, 0, 1) : 0;
+      const engNoiseLvl = speedAir * speedAir * (0.004 + throttle * 0.026) * (0.35 + 0.65 * rpmNorm);
+      this._engNoiseFilter.frequency.setTargetAtTime(clamp(115 + speed * 5.2 + rpmNorm * 190 + throttle * 55, 110, 620), now, 0.045);
+      this._engNoiseGain.gain.setTargetAtTime(engNoiseLvl, now, 0.045);
       const rpmTame = 1 - 0.12 * clamp((rpm - 6200) / 2800, 0, 1);
       let lvl = (0.38 + 0.62 * throttle) * (boosting ? prof.boostLevel : prof.engLevel) * rpmTame * (tel.shifting ? 0.52 : 1);
       if (tel.revLimiter) {
@@ -314,14 +331,14 @@ export class AudioEngine {
       this._whineOsc.frequency.setTargetAtTime(gF, now, 0.035);
       this._whineFilter.frequency.setTargetAtTime(gF, now, 0.035);
       this._whineFilter.Q.setTargetAtTime(1.9, now, 0.045);
-      this._whineNoiseGain.gain.setTargetAtTime(0.04, now, 0.04);
+      this._whineNoiseGain.gain.setTargetAtTime(0.03 * clamp((speed - 4) / 32, 0, 1), now, 0.04);
       this._whineGain.gain.setTargetAtTime(prof.whineLevel * clamp(speed / 45, 0.2, 1.05) * (0.45 + 0.55 * throttle), now, 0.045);
     } else if (prof.whineType === 'turbo' && this._turboSpool > 0.05) {
       const tF = clamp(920 + this._turboSpool * 820 + rpm * 0.04, 800, Math.min(2100, nyq));
       this._whineOsc.frequency.setTargetAtTime(tF, now, 0.04);
       this._whineFilter.frequency.setTargetAtTime(tF, now, 0.04);
       this._whineFilter.Q.setTargetAtTime(1.7, now, 0.045);
-      this._whineNoiseGain.gain.setTargetAtTime(0.18, now, 0.045);
+      this._whineNoiseGain.gain.setTargetAtTime(0.14 * clamp((speed - 3) / 28, 0, 1) * clamp(this._turboSpool, 0, 1), now, 0.045);
       this._whineGain.gain.setTargetAtTime(prof.whineLevel * clamp(this._turboSpool, 0, 1.05), now, 0.045);
     } else {
       this._whineGain.gain.setTargetAtTime(0, now, 0.05);
@@ -361,10 +378,11 @@ export class AudioEngine {
     this._grassFilter.frequency.setTargetAtTime(clamp((onGrass ? 115 : 185) + speed * 2.2, 85, 380), now, 0.06);
     this._grassGain.gain.setTargetAtTime(gLvl, now, 0.055);
 
-    // Wind rush
-    const vN = clamp(speed / 95, 0, 1.35);
-    this._windFilter.frequency.setTargetAtTime(clamp(220 + speed * 10, 160, Math.min(1800, nyq)), now, 0.085);
-    this._windGain.gain.setTargetAtTime(clamp(vN * vN * 0.11 + (boosting ? 0.03 : 0), 0, 0.18), now, 0.085);
+    // Wind rush: silent when stationary/slow, smoothly ramps pitch & level with real vehicle speed
+    const vN = speed > 4.0 ? clamp((speed - 4.0) / 82, 0, 1.35) : 0;
+    const windLvl = vN > 0 ? clamp(Math.pow(vN, 2.1) * 0.13 + (boosting && speed > 10 ? 0.025 : 0), 0, 0.18) : 0;
+    this._windFilter.frequency.setTargetAtTime(clamp(175 + speed * 14.5, 160, Math.min(1850, nyq)), now, 0.085);
+    this._windGain.gain.setTargetAtTime(windLvl, now, 0.085);
 
     // Rain ambience & softened wet tire spray
     this._rainGain.gain.setTargetAtTime(wet > 0.05 ? wet * 0.042 : 0, now, 0.12);

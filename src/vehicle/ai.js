@@ -48,7 +48,7 @@ export function buildRacingLine(track) {
 export function computeSpeedProfile(racingLine, track, skill = 1.0, grip = 1.0, clA = 0.8, mass = 1480) {
   const { lineCurvature, ds, sampleCount } = racingLine, { samples } = track;
   const vmax = new Float32Array(sampleCount);
-  const baseMu = Math.min(0.89 * grip, 0.95) * (track.isRain ? 0.75 : 1.0);
+  const baseMu = Math.min(0.895 * grip, 0.955) * (track.isRain ? 0.75 : 1.0);
   const cornerSkill = Math.sqrt(Math.max(0.5, skill)), topSpeed = 92 * (0.92 + skill * 0.12);
 
   for (let i = 0; i < sampleCount; i++) {
@@ -99,7 +99,7 @@ export class AIDriver {
     const car = this.car, speed = car.telemetry.speedAbs;
     const hint = car.trackHint >= 0 ? car.trackHint : this.track.project(car.pos, -1).index;
     const { sampleCount, ds, offsets } = this.line, halfWidth = this.track.halfWidth;
-    const maxLat = Math.max(1.2, halfWidth - 1.5), skillMult = clamp(1 + rubberbandDelta, 0.97, 1.03);
+    const maxLat = Math.max(1.2, halfWidth - 1.5), skillMult = clamp(1 + rubberbandDelta, 0.97, 1.06);
     const curLat = car.lastValidProj ? car.lastValidProj.lateral : 0, absLat = Math.abs(curLat);
 
     const tIdx0 = (hint + Math.max(2, Math.round(clamp(7.0 + 0.42 * speed, 8.0, 42.0) / ds))) % sampleCount;
@@ -113,39 +113,52 @@ export class AIDriver {
     const vFwd = car.vel.dot(this._fwd), vRight = car.vel.dot(this._right);
     const bodySlip = vFwd > 5.0 ? Math.atan2(vRight, vFwd) : 0, absBodySlip = Math.abs(bodySlip);
 
-    // Room-aware overtaking & side-by-side clearance
-    const aheadRange = Math.min(22.0, 11.0 + speed * 0.2);
+    // Aggressive wheel-to-wheel overtaking, inside-line defense & minimal yielding
+    const aheadRange = Math.min(24.0, 12.0 + speed * 0.22);
     let desiredAvoid = 0, closestAlong = Infinity, blockingCar = null, blockingLat = 0, sideNudge = 0, trafficCap = Infinity;
+    let attackerBehind = null, attackerLat = 0, closestBehind = -Infinity;
     for (let i = 0; i < allCars.length; i++) {
       const other = allCars[i];
       if (other === car) continue;
       const dx = other.pos.x - car.pos.x, dz = other.pos.z - car.pos.z, d2 = dx * dx + dz * dz;
       if (d2 > aheadRange * aheadRange || d2 < 0.05) continue;
       const along = dx * this._fwd.x + dz * this._fwd.z, lat = dx * this._right.x + dz * this._right.z;
-      if (along >= -3.8 && along <= 1.2 && Math.abs(lat) < 2.65) sideNudge += (lat >= 0 ? -1 : 1) * (2.65 - Math.abs(lat)) * 1.1;
-      if (along > 0.5 && along < aheadRange && Math.abs(lat) < 2.85) {
+      // Hold ground wheel-to-wheel; only nudge at true door-to-door overlap (< 1.95m)
+      const sideThr = isCorner ? 2.45 : 2.15;
+      if (along >= -3.4 && along <= 1.0 && Math.abs(lat) < sideThr) sideNudge += (lat >= 0 ? -1 : 1) * (sideThr - Math.abs(lat)) * (isCorner ? 0.95 : 0.4);
+      if (along > 0.5 && along < aheadRange && Math.abs(lat) < 2.6) {
         if (along < closestAlong) { closestAlong = along; blockingCar = other; blockingLat = lat; }
-        if (along < 8.5 && Math.abs(lat) < 2.1) trafficCap = Math.min(trafficCap, Math.max(4, other.telemetry.speedAbs + (along - 5.2) * 2.2));
+        // Stay glued to bumper for slipstream & late dive; keep enough braking margin to avoid rear-ending
+        const capDist = this.track.isRain ? 8.2 : isCorner ? 8.5 : 7.6;
+        const capRef = isCorner || this.track.isRain ? 5.2 : 4.8;
+        if (along < capDist && Math.abs(lat) < (isCorner ? 2.05 : 1.95)) trafficCap = Math.min(trafficCap, Math.max(4, other.telemetry.speedAbs + (along - capRef) * 2.3));
+      } else if (along >= -14.0 && along < -2.2 && Math.abs(lat) < 3.6 && along > closestBehind) {
+        closestBehind = along; attackerBehind = other; attackerLat = lat;
       }
     }
 
     const baseOffset0 = offsets[tIdx0];
     if (blockingCar) {
       const oLat = blockingCar.lastValidProj ? blockingCar.lastValidProj.lateral : clamp(curLat + blockingLat, -maxLat, maxLat);
-      const pMax = Math.max(1.2, halfWidth - (highCornerG > 4.2 ? 2.3 : isCorner ? 2.1 : 1.8));
+      const pMax = Math.max(1.2, halfWidth - (highCornerG > 4.2 ? 2.25 : isCorner ? 2.05 : 1.65));
       const rL = oLat + pMax, rR = pMax - oLat, inSide = isCorner ? (tSample0.curvature > 0 ? -1 : 1) : 0;
       const nat = blockingLat >= 0 ? -1 : 1, natR = nat < 0 ? rL : rR, altR = nat < 0 ? rR : rL;
       const passSide = inSide !== 0
-        ? ((inSide < 0 ? rL : rR) >= 2.6 ? inSide : (rR >= rL ? 1 : -1))
-        : (natR >= 2.8 && natR >= altR - 1.5 ? nat : (rR >= rL ? 1 : -1));
-      desiredAvoid = clamp(oLat + passSide * 2.85, -pMax, pMax) - baseOffset0;
+        ? ((inSide < 0 ? rL : rR) >= 2.25 ? inSide : (rR >= rL ? 1 : -1))
+        : (natR >= 2.35 && natR >= altR - 1.5 ? nat : (rR >= rL ? 1 : -1));
+      desiredAvoid = clamp(oLat + passSide * (isCorner ? 2.68 : 2.45), -pMax, pMax) - baseOffset0;
       if (highCornerG > 4.2) desiredAvoid = clamp(desiredAvoid, -1.2, 1.2);
+    } else if (attackerBehind && !this.track.isRain && highCornerG < 2.6 && localCurv < 1 / 200 && speed > 22 && this.vmax[(hint + Math.round(85 / ds)) % sampleCount] > speed - 2.0) {
+      // Defend inside line on straights & fast entries without swerving inside heavy braking zones
+      const defSide = attackerLat >= 0 ? 1 : -1;
+      const defTarget = clamp(baseOffset0 + defSide * 1.15, -maxLat + 0.6, maxLat - 0.6);
+      desiredAvoid = defTarget - baseOffset0;
     } else if (sideNudge !== 0) {
       desiredAvoid = clamp(curLat + sideNudge, -maxLat, maxLat) - baseOffset0;
-      if (highCornerG > 4.2) desiredAvoid = clamp(desiredAvoid, -1.2, 1.2);
+      if (highCornerG > 4.5) desiredAvoid = clamp(desiredAvoid, -1.0, 1.0);
     }
 
-    const avoidRate = desiredAvoid !== 0 ? (isCorner ? 1.5 : 3.0) : 2.2;
+    const avoidRate = desiredAvoid !== 0 ? (isCorner ? 1.65 : 3.8) : 2.4;
     this.avoidOffset = lerp(this.avoidOffset, desiredAvoid, Math.min(1, dt * avoidRate));
     const edgeRatio = clamp((absLat - (halfWidth - 1.6)) / 1.8, 0, 1);
     const lookDist = clamp(7.0 + 0.42 * speed, 8.0, 42.0) * (1 - 0.36 * edgeRatio);
@@ -169,8 +182,8 @@ export class AIDriver {
     if (trafficCap < targetSpeed) targetSpeed = trafficCap;
 
     const absAvoid = Math.abs(this.avoidOffset);
-    if (absAvoid > 0.7 && (localCurv > 0.003 || highCornerG > 3.2)) {
-      targetSpeed *= 1 - clamp((absAvoid - 0.7) * 0.038, 0, 0.13);
+    if (absAvoid > 0.8 && (localCurv > 0.003 || highCornerG > 3.3)) {
+      targetSpeed *= 1 - clamp((absAvoid - 0.8) * 0.042, 0, 0.14);
     }
     if (absLat > halfWidth - 0.9) {
       targetSpeed = Math.min(targetSpeed, lerp(targetSpeed, Math.min(targetSpeed, 28), clamp((absLat - (halfWidth - 0.9)) / 3.2, 0, 1)));
@@ -215,9 +228,12 @@ export class AIDriver {
     if (rollRisk || upY < 0.985) throttle = Math.min(throttle, 0.2);
 
     const farIdx = (hint + Math.round(55 / ds)) % sampleCount;
-    const boost = this.difficultyMult >= 0.92 && speed > 30 && speedErr > 4.0 && this.vmax[farIdx] > speed + 5.0
-      && Math.abs(tSample.curvature) < 1 / 400 && Math.abs(this.track.samples[farIdx].curvature) < 1 / 400
-      && car.ers > 0.72 && throttle > 0.85 && absBodySlip < 0.05 && absLat < halfWidth - 1.5 && !blockingCar;
+    const brakeLookIdx = (hint + Math.round(85 / ds)) % sampleCount;
+    const combatBoost = ((blockingCar && closestAlong > 9.5) || !!attackerBehind) && this.vmax[brakeLookIdx] > speed + 2.0;
+    const boost = this.difficultyMult >= 0.88 && speed > 26 && (speedErr > 2.8 || combatBoost) && this.vmax[farIdx] > speed + 5.0
+      && Math.abs(tSample.curvature) < 1 / 320 && Math.abs(this.track.samples[farIdx].curvature) < 1 / 320
+      && car.ers > (combatBoost ? 0.36 : 0.58) && throttle > 0.82 && absBodySlip < 0.065 && absLat < halfWidth - 1.4
+      && (!blockingCar || closestAlong > 9.0);
 
     return { throttle, brake, steer, boost, handbrake: false, shiftUp: false, shiftDown: false, isKeyboardSteer: false, isAI: true };
   }

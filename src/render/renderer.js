@@ -105,7 +105,8 @@ export class GameRenderer {
     // Target crisp 1K+ long-edge resolution on mobile landscape screens without exceeding native DPR
     if (preset.targetLong && longCss > 0 && !this.isSoftwareRenderer) {
       const targetDpr = preset.targetLong / longCss;
-      cap = Math.max(cap, Math.min(2.75, targetDpr));
+      const maxCap = this.isCoarsePointer ? (qualityKey === 'ultra' ? 2.25 : qualityKey === 'high' ? 2.0 : 1.65) : 2.75;
+      cap = Math.max(cap, Math.min(maxCap, targetDpr));
     }
     let dpr = Math.min(native, cap) * this.dynamicDprScale;
     const floor = this.isSoftwareRenderer && qualityKey === 'low' ? 0.72 : (preset.minDpr ?? 0.85);

@@ -59,12 +59,12 @@ export class VehiclePhysics {
     this._safePos = new THREE.Vector3(); this._safeVel = new THREE.Vector3();
     this._safeQuat = new THREE.Quaternion(); this._safeAngVel = new THREE.Vector3();
 
-    this.rpm = IDLE_RPM; this.gear = 1; this.shiftTimer = 0; this.pendingGear = null;
+    this.rpm = IDLE_RPM; this.gear = 1; this.shiftTimer = 0; this.pendingGear = null; this._autoShiftCd = 0;
     this.revLimiter = false; this.throttleApplied = 0; this.brakeApplied = 0;
     this.steerNormalized = 0; this.steerAngle = 0; this.upsideDownTimer = 0;
     this.trackHint = -1; this.lastValidProj = null; this._tcsMult = 1.0; this._justReset = true;
     this._thrEnv = 0; this._brkEnv = 0; this._steerHold = 0; this._prevSteerSign = 0;
-    this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false;
+    this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false; this._driftIntentTimer = 0; this._driftIntentTimer = 0;
 
     const defs = [
       ['fl', -FRONT_HALF_TRACK, FRONT_Z, true, true], ['fr', FRONT_HALF_TRACK, FRONT_Z, true, false],
@@ -121,11 +121,11 @@ export class VehiclePhysics {
     this.prevPos.copy(this.pos); this.prevQuat.copy(this.quat);
     this._saveSafeState();
 
-    this.rpm = IDLE_RPM; this.gear = 1; this.shiftTimer = 0; this.pendingGear = null;
+    this.rpm = IDLE_RPM; this.gear = 1; this.shiftTimer = 0; this.pendingGear = null; this._autoShiftCd = 0;
     this.steerNormalized = 0; this.steerAngle = 0; this.upsideDownTimer = 0;
     this.revLimiter = false; this.trackHint = -1; this._tcsMult = 1.0; this._justReset = true;
     this._thrEnv = 0; this._brkEnv = 0; this._steerHold = 0; this._prevSteerSign = 0;
-    this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false;
+    this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false; this._driftIntentTimer = 0; this._driftIntentTimer = 0;
 
     const t = this.telemetry;
     t.ers = 1.0; t.boosting = false; t.slipstream = 0;
@@ -271,8 +271,10 @@ export class VehiclePhysics {
       const neutralExit = Math.abs(rawS) <= 0.10 && !handbrake;
       const sweetBlend = clamp((absSlip - 0.14) / 0.22, 0, 1);
       const overBlend = clamp((absSlip - lerp(0.68, 0.32, hiSpeedT)) / 0.24, 0, 1);
+      // While holding steer into a drift, blend automatic countersteer above 12 deg so front wheels stay near optimal apex slip instead of snowplowing at 55+ deg
+      const driftCsBlend = (this._driftIntentTimer > 0.05 || handbrake) ? clamp((absSlip - 0.20) / 0.22, 0, 1) : 0;
       const baseAssist = steeringIntoDrift
-        ? lerp(0.08, 0.12, sweetBlend)
+        ? lerp(0.08, 0.62, driftCsBlend)
         : neutralExit
           ? lerp(lerp(0.10, 0.16, sweetBlend), lerp(0.20, 0.30, sweetBlend), hiSpeedT)
           : lerp(0.22, 0.34, sweetBlend);
@@ -368,12 +370,20 @@ export class VehiclePhysics {
     this.rpm = lerp(this.rpm, clamp(engineRpm, IDLE_RPM, effRedline + 150), clamp(dt * 28, 0, 1));
     this.revLimiter = this.rpm >= effRedline - 20;
 
-    if (!lockFirstGear && useAutoShift && this.shiftTimer <= 0 && this.gear >= 1) {
-      const roadOmega = Math.max(0, vFwd) / WHEEL_RADIUS;
+    if (this._autoShiftCd > 0) this._autoShiftCd = Math.max(0, this._autoShiftCd - dt);
+    if (!lockFirstGear && useAutoShift && this.shiftTimer <= 0 && this._autoShiftCd <= 0 && this.gear >= 1) {
+      const shiftSpeed = (isDrifting || handbrake) ? Math.max(Math.max(0, vFwd), vAbs * 0.90) : Math.max(0, vFwd);
+      const roadOmega = shiftSpeed / WHEEL_RADIUS;
       const roadRpm = Math.abs(roadOmega * totalRatio) * (60 / (Math.PI * 2));
-      const downRpm = brakeIn > 0.45 ? 5200 : 3800;
-      if (Math.min(this.rpm, roadRpm * 1.08) >= (throttleIn < 0.3 ? 6500 : 8450) && this.gear < GEAR_RATIOS.length && vFwd > 6.0) this.shiftUp();
-      else if (roadRpm < downRpm && this.gear > 1 && Math.abs(roadOmega * GEAR_RATIOS[this.gear - 2] * FINAL_DRIVE) * (60 / (Math.PI * 2)) < 8200) this.shiftDown();
+      const upRpm = boosting ? 9350 : (throttleIn < 0.45 ? 7200 : 8550);
+      const driftDownshift = handbrake || isDrifting;
+      const downRpm = brakeIn > 0.45 ? 5300 : (driftDownshift ? 5450 : (throttleIn > 0.75 ? 4450 : 3750));
+      const maxLowerRpm = (brakeIn > 0.45 || driftDownshift) ? 8450 : 7950;
+      if (!handbrake && brakeIn < 0.15 && throttleIn > 0.18 && Math.min(this.rpm, roadRpm * 1.08) >= upRpm && this.gear < GEAR_RATIOS.length && vFwd > 6.0) {
+        if (this.shiftUp()) this._autoShiftCd = 0.22;
+      } else if (roadRpm < downRpm && this.gear > 1 && Math.abs(roadOmega * GEAR_RATIOS[this.gear - 2] * FINAL_DRIVE) * (60 / (Math.PI * 2)) < maxLowerRpm) {
+        if (this.shiftDown()) this._autoShiftCd = 0.16;
+      }
     }
 
     // Speed-segmented drift envelope: low-mid speed (<135 km/h) effortless 20-30 deg throttle drift; high speed (>140 km/h) tight planted carving
@@ -387,13 +397,13 @@ export class VehiclePhysics {
       : 0;
 
     // Golden drift power window: dynamically narrows with hiSpeedT; keeps 0.75 blend on low-speed neutral-steer throttle surf
-    const angleCapNormal = lerp(0.52, 0.24, hiSpeedT); // ~30 deg low-mid -> ~13.8 deg @ 200 km/h
-    const angleCapHb = lerp(0.62, 0.30, hiSpeedT);     // ~35.5 deg low-mid -> ~17.2 deg @ 200 km/h
+    const angleCapNormal = isAI ? lerp(0.46, 0.24, hiSpeedT) : lerp(0.52, 0.36, hiSpeedT); // ~30 deg low-mid -> ~20.6 deg @ 200 km/h
+    const angleCapHb = lerp(0.60, 0.42, hiSpeedT);     // ~34.4 deg low-mid -> ~24.0 deg @ 200 km/h
     const rawDriftPower = !isAI && vAbs > 8.0 && throttleIn > 0.25
       ? clamp((absSlip - 0.12) / 0.09, 0, 1) * (1 - clamp((absSlip - (handbrake ? angleCapHb : angleCapNormal)) / 0.14, 0, 1))
       : 0;
     const neutralDriftKeep = lerp(0.75, 0.15, hiSpeedT);
-    const driftPowerBlend = rawDriftPower * (counterSteer ? 0.0 : neutralSteer ? neutralDriftKeep : 1.0) * (1 - 0.55 * hiSpeedT);
+    const driftPowerBlend = (this._driftIntentTimer > 0.05 || handbrake ? rawDriftPower : 0) * (counterSteer ? 0.0 : neutralSteer ? neutralDriftKeep : 1.0) * (1 - 0.28 * hiSpeedT);
     const inDriftWindow = !isAI && vAbs > 8.0 && absSlip >= 0.14 && absSlip <= (handbrake ? angleCapHb : angleCapNormal) + 0.05 && throttleIn > 0.25 && !counterSteer;
 
     // TCS: generous 0.28-0.52 golden slip window (0.85-1.0 throttle floor) at low-mid speed to hold long drifts; narrows at high speed
@@ -453,7 +463,19 @@ export class VehiclePhysics {
     const rearBias = (this.spec.rearGripBias ?? 0.95) - 0.015 * hiSpeedT;
     const brakeSpeedT = isAI ? 0 : clamp((vAbs - 25) / 20, 0, 1); // braking-stability blend: 0 below ~90 km/h, 1 above ~162 km/h
     const activeHandbrakeDrift = handbrake && vAbs >= 4.0;
-    const frontApexBlend = !isAI && vAbs > 8.0 && absSlip > 0.12 && steeringIntoDrift ? clamp((absSlip - 0.12) / 0.14, 0, 1) : 0;
+    // Explicit drift-intent latch: only handbrake (P) or braking while turning opens the drift envelope.
+    // Steering + throttle alone stays planted in pure grip mode!
+    const brakeTurnInit = !isAI && brakeIn > 0.22 && Math.abs(rawS) > 0.25 && vAbs > 10.0;
+    if (!isAI && (activeHandbrakeDrift || brakeTurnInit)) {
+      this._driftIntentTimer = activeHandbrakeDrift ? 2.2 : 1.2;
+    } else if (this._driftIntentTimer > 0) {
+      if (isDrifting && throttleIn > 0.25 && !counterSteer) this._driftIntentTimer = Math.max(this._driftIntentTimer - dt * 0.45, 0.35);
+      else this._driftIntentTimer = Math.max(0, this._driftIntentTimer - dt * 1.4);
+    }
+    const driftModeActive = !isAI && (activeHandbrakeDrift || this._driftIntentTimer > 0.05);
+    const frontApexBlend = driftModeActive && vAbs > 8.0 && ((absSlip > 0.05 && steeringIntoDrift) || (activeHandbrakeDrift && Math.abs(rawS) > 0.2))
+      ? clamp(Math.max((absSlip - 0.05) / 0.13, activeHandbrakeDrift ? 0.78 : 0), 0, 1)
+      : 0;
     const midDriftDriveBlend = !isAI && vAbs > 10.0 && throttleIn > 0.25 && absSlip > 0.12 && absSlip < angleCapNormal + 0.12
       ? clamp((absSlip - 0.12) / 0.10, 0, 1) * (1 - clamp((absSlip - angleCapNormal) / 0.14, 0, 1))
       : 0;
@@ -487,7 +509,8 @@ export class VehiclePhysics {
       this._vc.copy(this.vel).add(this._tmpA.crossVectors(this._angVelWorld, this._rVec));
       const vLong = this._vc.dot(this._wheelFwd), vLat = this._vc.dot(this._wheelRight), vDenom = Math.max(Math.abs(vLong), 2.5);
 
-      let brakeT = (w.isFront ? this.params.brakeFront : this.params.brakeRear * (Math.abs(this.steerAngle) > 0.04 ? 0.72 : 0.94)) * bScale * brakeIn;
+      const rearSteerBias = lerp(0.94, 0.70, clamp(Math.abs(this.steerAngle) / 0.14, 0, 1));
+      let brakeT = (w.isFront ? this.params.brakeFront : this.params.brakeRear * rearSteerBias) * bScale * brakeIn;
       if (staticHold) brakeT = Math.max(brakeT, 2200);
       if (handbrake && !w.isFront && !activeHandbrakeDrift) brakeT = Math.max(brakeT, 3600);
       if (escActive && w.isFront && ((this.angVel.y > 0 && !w.isLeft) || (this.angVel.y < 0 && w.isLeft))) brakeT += escOuterFrontBrake;
@@ -498,9 +521,10 @@ export class VehiclePhysics {
       const latUse = clamp(Math.abs(Math.atan2(vLat, vDenom)) / this.params.peakAlpha, 0, 1);
       // EBD-style: while cornering under brakes the rear slip target drops sharply so the rear keeps lateral grip (no brake spin)
       const cornerDemand = clamp(Math.abs(this.angVel.y) * vAbs / (GRAVITY * BASE_TIRE_MU * this.params.gripMult), 0, 1);
-      const absThresh = w.isFront
+      const wetAbsScale = w.mu < 0.85 ? 0.88 : 1.0;
+      const absThresh = (w.isFront
         ? -0.165 * (1 - 0.35 * latUse) * (1 - 0.20 * cornerDemand)
-        : -0.14 * (1 - 0.35 * latUse) * (1 - 0.60 * cornerDemand * lerp(0.5, 1.0, brakeSpeedT));
+        : -0.14 * (1 - 0.35 * latUse) * (1 - 0.60 * cornerDemand * lerp(0.5, 1.0, brakeSpeedT))) * wetAbsScale;
       if (useABS && brakeIn > 0.1 && vAbs > 3.0) {
         // Slip-controller ABS: cap brake torque around the tire's own friction torque, scaled by slip error.
         // Holds kappa near the target instead of bang-bang cycling, so full-pedal stops are firm and predictable.
@@ -523,13 +547,13 @@ export class VehiclePhysics {
         fx = fMag * (sK / s) * lowTraction * brakeTraction;
         fy = -fMag * (sA / s);
         if (w.isFront && frontApexBlend > 0.01) {
-          // Front apex fulcrum bite (+14% lateral guidance when actively steering into drift) so nose carves the apex
-          fy *= 1 + 0.14 * frontApexBlend;
+          // Front apex fulcrum bite (+32% lateral guidance when steering into drift) so nose carves tightly around the apex
+          fy *= 1 + 0.38 * frontApexBlend;
         }
         // Smooth Horizon-style handbrake: break rear lateral bite cleanly without dead-locking or nose-diving speed
         if (activeHandbrakeDrift && !w.isFront) {
-          fy *= 0.36;
-          if (fx < 0) fx *= 0.25;
+          fy *= 0.40;
+          if (fx < 0) fx *= 0.65;
         } else if (!w.isFront && exitIntent && exitStrength > 0.01) {
           // Measured exit hook-up: progressive rear bite recovery on countersteer, throttle lift, or high-speed alignment
           fy *= 1 + (counterSteer ? 0.11 : 0.09) * exitStrength;
@@ -537,14 +561,18 @@ export class VehiclePhysics {
         } else if (!w.isFront && midDriftDriveBlend > 0.01) {
           // Crisp forward exit drive + low-mid speed throttle drift sustain (attenuated smoothly at high speed)
           if (fx > 0) fx *= 1 + 0.22 * midDriftDriveBlend;
-          if (driftPowerBlend > 0.05 && w.kappa > 0.05) {
-            const sustainDrop = 0.17 * (1 - 0.65 * hiSpeedT) * driftPowerBlend * clamp(w.kappa / 0.44, 0, 1);
+          if (driftPowerBlend > 0.05 && w.kappa > 0.04) {
+            const sustainDrop = 0.30 * (1 - 0.30 * hiSpeedT) * driftPowerBlend * clamp(w.kappa / 0.36, 0.25, 1);
             fy *= 1 - sustainDrop;
           }
         }
       }
       if (vAbs < 3.0) fy = lerp(-vLat * this.mass * 2.0, fy, clamp(vAbs / 3.0, 0, 1));
-      if (Math.abs(vLong) > 0.15) fx -= this.params.rollResist * (w.surface === 'grass' ? 1.45 : 1.0) * w.fz * Math.sign(vLong);
+      if (Math.abs(vLong) > 0.15) {
+        const surfMult = w.surface === 'runoff' ? 6.2 : w.surface === 'grass' ? 4.0 : 1.0;
+        const sinkDrag = w.surface === 'runoff' ? 0.0038 : w.surface === 'grass' ? 0.0020 : 0.0;
+        fx -= (this.params.rollResist * surfMult * w.fz + sinkDrag * vLong * vLong * clamp(w.fz / (this.mass * GRAVITY * 0.25), 0.3, 1.6)) * Math.sign(vLong);
+      }
       w.fx = fx; w.fy = fy;
 
       this._tmpA.copy(this._wheelFwd).multiplyScalar(fx).addScaledVector(this._wheelRight, fy);
@@ -570,7 +598,7 @@ export class VehiclePhysics {
         newOmega = Math.abs(newOmega) <= maxD ? 0 : newOmega - Math.sign(newOmega) * maxD;
       } else if (!isAI && !w.isFront && useTCS && vLong > 6.0) {
         // Golden slip wheel-speed limiter: up to 0.50 at low-mid speed to hold long drifts, tighter at high speed & on exit
-        const maxSlipRatio = exitIntent ? 0.16 : (driftPowerBlend > 0.05 ? lerp(0.18, lerp(0.50, 0.28, hiSpeedT), driftPowerBlend) : 0.18);
+        const maxSlipRatio = exitIntent ? 0.16 : (driftPowerBlend > 0.05 ? lerp(0.18, lerp(0.52, 0.28, hiSpeedT), driftPowerBlend) : 0.18);
         const maxOmega = (vLong / WHEEL_RADIUS) * (1 + maxSlipRatio);
         if (newOmega > maxOmega) {
           newOmega = Math.min(lerp(newOmega, maxOmega, clamp(dt * (exitIntent ? 54 : 38), 0, 1)), maxOmega * 1.02);
@@ -587,22 +615,27 @@ export class VehiclePhysics {
     const sweetDamp = vAbs > 5.0 && absSlip > 0.12 && (!exitIntent || spinningOutward)
       ? clamp((absSlip - 0.12) / 0.36, 0, 1) * lerp(useSteerAssist ? 600 : 380, useSteerAssist ? 900 : 560, hiSpeedT) : 0;
     // High-speed yaw damping: later onset (0.05 -> 0.09 rad) and roughly half the gain so the nose can still rotate into the apex
-    const hiSpeedYawDamp = !isAI && hiSpeedT > 0.1 && absSlip > 0.09
-      ? hiSpeedT * clamp((absSlip - 0.09) / 0.18, 0, 1) * (useSteerAssist ? 650 : 380) : 0;
+    const hiSpeedYawDamp = !isAI && hiSpeedT > 0.1 && !activeHandbrakeDrift && absSlip > 0.14
+      ? hiSpeedT * clamp((absSlip - 0.14) / 0.20, 0, 1) * (useSteerAssist ? 360 : 220) : 0;
     // Exit arrest ramps in with slip angle instead of a 1200 step the instant exitIntent flips on
     const exitArrestDamp = exitIntent && spinningOutward && vAbs > 5.0
       ? (useSteerAssist ? 650 : 380) * clamp(absSlip / 0.25, 0.25, 1) : 0;
     const overSlip = Math.max(0, absSlip - angleCap);
     const overDamp = vAbs > 5.0 && overSlip > 0 && spinningOutward
-      ? clamp(overSlip / 0.22, 0, 1) * lerp(useSteerAssist ? 2900 : 1550, useSteerAssist ? 4200 : 2200, hiSpeedT) : 0;
+      ? clamp(overSlip / (activeHandbrakeDrift ? 0.18 : 0.28), 0, 1) * lerp(useSteerAssist ? 2400 : 1400, activeHandbrakeDrift ? (useSteerAssist ? 3800 : 2000) : (useSteerAssist ? 2500 : 1450), hiSpeedT) : 0;
     const yawDamp = 380 + sweetDamp + hiSpeedYawDamp + exitArrestDamp + overDamp;
     this._torqueLocal.x -= this.angVel.x * 200;
     this._torqueLocal.y -= this.angVel.y * yawDamp;
 
-    if (!isAI && activeHandbrakeDrift && Math.abs(rawS) > 0.08 && absSlip < 0.36) {
-      // Crisp, effortless Horizon-style tail kick when tapping handbrake while turning
-      const hbFade = 1 - clamp(absSlip / 0.38, 0, 1);
-      this._torqueLocal.y += Math.sign(rawS) * clamp(vAbs / 24, 0.3, 1.0) * hbFade * 1150;
+    if (!isAI && activeHandbrakeDrift && Math.abs(rawS) > 0.08 && absSlip < angleCapHb + 0.04) {
+      // Crisp, effortless Horizon-style tail kick scaled for both low-speed hairpins and 200+ km/h sweepers
+      const hbFade = 1 - clamp(absSlip / (angleCapHb + 0.05), 0, 1);
+      const hbHiBoost = lerp(1.0, 1.02, hiSpeedT);
+      this._torqueLocal.y += Math.sign(rawS) * clamp(vAbs / 24, 0.3, 1.0) * hbFade * 1020 * hbHiBoost;
+    } else if (driftModeActive && steeringIntoDrift && throttleIn > 0.30 && vFwd > 10.0 && absSlip > 0.08 && absSlip < angleCap * 0.98) {
+      // Self-limiting nose-tuck torque inside the drift sweet spot so throttle drifts hold angle and carve the apex even at high speed
+      const tuckFade = (1 - clamp((absSlip - 0.16) / Math.max(0.10, angleCap * 0.98 - 0.16), 0, 1)) * (1 - 0.28 * hiSpeedT);
+      this._torqueLocal.y += Math.sign(rawS) * throttleIn * clamp(vAbs / 24, 0.35, 1.0) * tuckFade * 960;
     } else if (!isAI && brakeIn > 0.18 && vFwd > 8.0 && Math.abs(this.steerAngle) > 0.03 && absSlip < 0.24) {
       const tbFade = 1 - clamp((absSlip - 0.08) / 0.16, 0, 1);
       // Only rotate while under-rotating vs. a grip-limited yaw target: sharp braked turn-in, no spin once the nose is in
@@ -617,7 +650,7 @@ export class VehiclePhysics {
 
     if (vAbs > 5.0 && vFwd > -1.0) {
       if (isAI) {
-        if (absSlip > 0.28) this._torqueLocal.y -= Math.sign(bodySlip) * clamp((absSlip - 0.28) / 0.32, 0, 1) * 4400;
+        if (absSlip > 0.20) this._torqueLocal.y -= Math.sign(bodySlip) * clamp((absSlip - 0.20) / 0.26, 0, 1) * 5200;
       } else if (brakeIn > 0.35 && !handbrake && throttleIn < 0.15 && absSlip > lerp(0.22, 0.10, brakeSpeedT)) {
         // Brake stability: at speed it engages from ~6 deg (was 12.6 deg) so heavy braking + steering can't swap ends
         const brkOn = lerp(0.22, 0.10, brakeSpeedT);
@@ -628,12 +661,12 @@ export class VehiclePhysics {
           // Horizon-style progressive unwind: lower target yaw rate, softer PD and ±2600 cap (was ±5500 hard snap)
           const slipT = clamp((absSlip - 0.03) / 0.14, 0, 1);
           const exitRate = counterSteer
-            ? lerp(0.85, 1.45, slipT) + hiSpeedT * 0.75
-            : lerp(0.55, 0.95, slipT) + hiSpeedT * 0.85;
+            ? lerp(0.75, 1.18, slipT) + hiSpeedT * 0.18
+            : lerp(0.45, 0.78, slipT) + hiSpeedT * 0.20;
           const targetExitYaw = -bodySlip * exitRate;
           const yawErr = targetExitYaw - this.angVel.y;
-          const pdGain = ((counterSteer ? 1050 : 620) + hiSpeedT * 850) * (useSteerAssist ? 1.0 : 0.65);
-          this._torqueLocal.y += clamp(yawErr * pdGain, -2600, 2600);
+          const pdGain = ((counterSteer ? 920 : 540) + hiSpeedT * 320) * (useSteerAssist ? 1.0 : 0.65);
+          this._torqueLocal.y += clamp(yawErr * pdGain, -1900, 1900);
         } else if (driftSurf) {
           // Low-mid speed on-throttle neutral steer: free-gliding surf in 15-30 deg; gently arrest near-straight (<9 deg) residual yaw
           if (absSlip < 0.16) {
@@ -643,20 +676,40 @@ export class VehiclePhysics {
         } else if (absSlip > 0.21) {
           // Stage 1: Horizon sweet spot (12-30 deg low-mid) — ultra-light torque on throttle lets player surf long corners
           const sweetT = clamp((absSlip - 0.21) / Math.max(0.12, angleCap - 0.21), 0, 1);
-          const driverMod = steeringIntoDrift && throttleIn > 0.25 ? lerp(0.05, 0.65, hiSpeedT) : 1.0;
+          const driverMod = driftModeActive && steeringIntoDrift && throttleIn > 0.25 ? lerp(0.0, 0.55, hiSpeedT) : 1.0;
           this._torqueLocal.y -= Math.sign(bodySlip) * sweetT * (useSteerAssist ? 900 : 520) * driverMod;
         }
         // Stage 2: Speed-tightened envelope cap (30 deg low-mid -> 11.5 deg @ 200 km/h) prevents high-speed crabbing & 180 spins
         if (overSlip > 0) {
-          const overT = clamp(overSlip / 0.22, 0, 1);
-          const capGain = lerp(1.0, 1.55, hiSpeedT);
-          this._torqueLocal.y -= Math.sign(bodySlip) * (overT * 2800 + overT * overT * 4600) * capGain * (useSteerAssist ? 1.0 : 0.55);
+          const deepSpinGuard = !activeHandbrakeDrift ? clamp((absSlip - 0.88) / 0.30, 0, 1) : 0; // gentle only past ~50 deg so normal drifts glide freely
+          const overT = clamp(overSlip / (activeHandbrakeDrift ? 0.16 : 0.28), 0, 1);
+          const capGain = activeHandbrakeDrift ? lerp(1.15, 2.15, hiSpeedT) : lerp(0.85, 1.28, hiSpeedT) + deepSpinGuard * 0.95;
+          this._torqueLocal.y -= Math.sign(bodySlip) * (overT * 2200 + overT * overT * 3600) * capGain * (useSteerAssist ? 1.0 : 0.55);
         }
       }
     }
     this._torqueLocal.z += kerbImpulseRoll * 0.5 - this.angVel.z * 220;
     if (Math.abs(rollSin) > 0.22) this._torqueLocal.z -= Math.sign(rollSin) * (Math.abs(rollSin) - 0.22) * 48000;
     if (Math.abs(pitchSin) > 0.24) this._torqueLocal.x -= Math.sign(pitchSin) * (Math.abs(pitchSin) - 0.24) * 42000;
+
+    // High-speed handbrake entry scrub: bleed excess kinetic energy smoothly when pulling (P) at corner entry
+    if (!isAI && activeHandbrakeDrift && vAbs > 12.0) {
+      const hbDecel = this.mass * GRAVITY * lerp(0.28, 0.58, hiSpeedT);
+      this._force.x -= (this.vel.x / vAbs) * hbDecel;
+      this._force.z -= (this.vel.z / vAbs) * hbDecel;
+    }
+
+    // Drift apex-carving centripetal boost: keeps velocity vector curving tightly around the corner even on 160-230 km/h sweepers
+    if (driftModeActive && (steeringIntoDrift || (activeHandbrakeDrift && Math.abs(rawS) > 0.2)) && (throttleIn > 0.20 || activeHandbrakeDrift) && vAbs > 10.0 && absSlip > 0.08 && absSlip < angleCap + 0.38) {
+      const carveT = clamp((absSlip - 0.06) / 0.10, 0, 1) * (1 - clamp((absSlip - (angleCap + 0.08)) / 0.30, 0, 1)) * (1 - 0.12 * hiSpeedT);
+      const speedDirX = this.vel.x / vAbs, speedDirZ = this.vel.z / vAbs;
+      const sgnTurn = Math.sign(rawS);
+      const inX = speedDirZ * sgnTurn, inZ = -speedDirX * sgnTurn;
+      const activeMult = activeHandbrakeDrift ? 0.78 : (0.42 * Math.max(0.6, throttleIn));
+      const carveForce = this.mass * GRAVITY * activeMult * carveT * clamp(vAbs / 22, 0.45, 1.15);
+      this._force.x += inX * carveForce;
+      this._force.z += inZ * carveForce;
+    }
 
     // 5. Semi-implicit Euler integration
     this.vel.addScaledVector(this._force, this.invMass * dt);
@@ -680,17 +733,35 @@ export class VehiclePhysics {
     const proj = groundProvider(this.pos.x, this.pos.z, this.trackHint, wetFactor);
     if (proj && proj.wallOffset && proj.sample) {
       this.lastValidProj = proj; this.trackHint = proj.index;
-      const absLat = Math.abs(proj.lateral), maxLat = proj.wallOffset - 1.05;
+      const right = proj.sample.right, tang = proj.sample.tangent;
+      // Exact visual car body half-extents (nose 2.20m, side fender 0.96m) — eliminates phantom air bounce
+      const halfExtent = Math.abs(this._fwd.x * right.x + this._fwd.z * right.z) * 2.20
+                       + Math.abs(this._right.x * right.x + this._right.z * right.z) * 0.96;
+      // Single-source barrier face inset:
+      // - Bare guardrail inner face is at wallOffset -> inset 0.04m
+      // - 2x enlarged tire stacks (outer radius 1.10m, center at wallOffset - 1.12m) have inner face at wallOffset - 2.22m
+      //   -> inset 2.16m gives 6cm tactile rubber compression with ZERO early air bounce!
+      const hasTireWall = Boolean(proj.sample.tireWallSide && Math.sign(proj.lateral) === proj.sample.tireWallSide);
+      const barrierInset = hasTireWall ? 2.16 : 0.04;
+      const absLat = Math.abs(proj.lateral), maxLat = proj.wallOffset - barrierInset - halfExtent;
       if (absLat > maxLat) {
-        const sign = Math.sign(proj.lateral), pen = absLat - maxLat, right = proj.sample.right;
+        const sign = Math.sign(proj.lateral), pen = absLat - maxLat;
         this.pos.x -= right.x * sign * pen; this.pos.z -= right.z * sign * pen;
         const vn = (this.vel.x * right.x + this.vel.z * right.z) * sign;
-        if (vn > 0) {
-          wallHitIntensity = clamp(vn / 18, 0.08, 1.0);
-          const tang = proj.sample.tangent, vt = (this.vel.x * tang.x + this.vel.z * tang.z) * 0.94, newVn = -vn * 0.18;
+        const vtRaw = this.vel.x * tang.x + this.vel.z * tang.z;
+        if (vn > 0.25) {
+          wallHitIntensity = clamp(vn / 17, 0.10, 1.0);
+          const scrub = clamp(0.95 - vn * 0.015, 0.62, 0.95);
+          const vt = vtRaw * scrub, newVn = -Math.min(vn * 0.22, 4.2);
           this.vel.x = right.x * sign * newVn + tang.x * vt;
           this.vel.z = right.z * sign * newVn + tang.z * vt;
-          this.angVel.x *= 0.25; this.angVel.y *= 0.45; this.angVel.z *= 0.25;
+          this.angVel.x *= 0.25; this.angVel.y *= 0.42; this.angVel.z *= 0.25;
+        } else if (Math.abs(vtRaw) > 4.0) {
+          const vt = vtRaw * Math.max(0.72, 1 - dt * 1.45), newVn = Math.min(vn, -0.12);
+          this.vel.x = right.x * sign * newVn + tang.x * vt;
+          this.vel.z = right.z * sign * newVn + tang.z * vt;
+          this.angVel.y *= 0.85;
+          wallHitIntensity = Math.max(wallHitIntensity, clamp((Math.abs(vtRaw) / 55) * 0.22, 0.05, 0.24));
         }
       }
     }

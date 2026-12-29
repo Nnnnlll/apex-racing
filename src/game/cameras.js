@@ -35,20 +35,25 @@ export class CameraController {
 
   setMode(mode) { if (CAMERA_MODES.includes(mode)) this.mode = mode; }
   cycleMode() { this.mode = CAMERA_MODES[(CAMERA_MODES.indexOf(this.mode) + 1) % CAMERA_MODES.length]; return this.mode; }
-  _isMobileLandscape() { return typeof window !== 'undefined' && (window.visualViewport?.height || window.innerHeight) <= 540 && this.camera.aspect > 1.75; }
+  _isMobileLandscape() {
+    if (typeof window === 'undefined') return false;
+    const h = window.visualViewport?.height || window.innerHeight;
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    return (h <= 540 || coarse) && this.camera.aspect > 1.35;
+  }
 
   snapToCar(carPhys) {
     this._fwd.set(0, 0, -1).applyQuaternion(carPhys.quat);
     this._up.set(0, 1, 0).applyQuaternion(carPhys.quat);
     const mob = this._isMobileLandscape();
-    this.currentPos.copy(carPhys.pos).addScaledVector(this._fwd, mob ? -6.05 : -6.2).addScaledVector(this._up, mob ? 2.08 : 2.0);
-    this.currentLook.copy(carPhys.pos).addScaledVector(this._fwd, mob ? 7.5 : 6.0).addScaledVector(this._up, mob ? -1.48 : 0.7);
+    this.currentPos.copy(carPhys.pos).addScaledVector(this._fwd, mob ? -6.55 : -6.2).addScaledVector(this._up, mob ? 2.26 : 2.0);
+    this.currentLook.copy(carPhys.pos).addScaledVector(this._fwd, mob ? 6.8 : 6.0).addScaledVector(this._up, mob ? -1.12 : 0.7);
     this._longG = this._latG = this._apexLead = this._boostFov = this._smoothPitchY = this._driftCamBlend = 0;
     this._smoothUp.set(0, 1, 0);
     this._smoothChaseDir.set(this._fwd.x, this._fwd.y * 0.25, this._fwd.z).normalize();
   }
 
-  updateRace(dt, elapsed, carPhys, lookBack = false, visualRoot = null) {
+  updateRace(dt, elapsed, carPhys, lookBack = false, visualRoot = null, groundProvider = null) {
     const basePos = visualRoot ? visualRoot.position : carPhys.pos;
     const baseQuat = visualRoot ? visualRoot.quaternion : carPhys.quat;
     this._fwd.set(0, 0, -1).applyQuaternion(baseQuat);
@@ -61,8 +66,8 @@ export class CameraController {
     // Acceleration squat / braking dive, corner apex-look lead, nitro FOV warp & tactile local rumble
     this._longG = THREE.MathUtils.lerp(this._longG, tel.gLong || 0, Math.min(1, dt * 8.2));
     this._latG = THREE.MathUtils.lerp(this._latG, tel.gLat || 0, Math.min(1, dt * 7.0));
-    const apexTarget = THREE.MathUtils.clamp((-(carPhys.steerAngle || 0) * 2.1 + (tel.gLat || 0) * 0.42) * (0.35 + speedNorm * 0.65), -1.55, 1.55);
-    this._apexLead = THREE.MathUtils.lerp(this._apexLead, apexTarget, Math.min(1, dt * 6.5));
+    const apexTarget = THREE.MathUtils.clamp((-(carPhys.steerAngle || 0) * 2.55 + (tel.gLat || 0) * 0.58) * (0.38 + speedNorm * 0.62), -2.05, 2.05);
+    this._apexLead = THREE.MathUtils.lerp(this._apexLead, apexTarget, Math.min(1, dt * 7.5));
     this._boostFov = THREE.MathUtils.lerp(this._boostFov, boosting ? 7.5 : 0.0, Math.min(1, dt * (boosting ? 9.5 : 5.0)));
 
     const targetShake = speedNorm * 0.016 + (tel.onGrass ? 0.035 : 0) + (tel.wallHit || 0) * 0.05 + (boosting ? 0.02 : 0);
@@ -73,7 +78,7 @@ export class CameraController {
     const isUltraWide = this.camera.aspect > 1.95;
     let targetFov = this.mode === 'chase' ? THREE.MathUtils.lerp(62, 80, speedNorm)
       : this.mode === 'cockpit' ? THREE.MathUtils.lerp(68, 78, speedNorm) : THREE.MathUtils.lerp(66, 84, speedNorm);
-    if (isUltraWide) targetFov = Math.max(54, targetFov - 4);
+    if (isUltraWide) targetFov = Math.max(56, targetFov - (this._isMobileLandscape() ? 2 : 4));
     this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov + this._boostFov, Math.min(1, dt * 6.5));
     this.camera.updateProjectionMatrix();
 
@@ -92,9 +97,9 @@ export class CameraController {
       const movingFwd = carPhys.vel.dot(this._fwd) > 2.0 && vHoriz > 10.0;
       const absDriftDeg = Math.abs(tel.driftAngle || 0);
       const speedGate = THREE.MathUtils.clamp((vHoriz - 10.0) / 10.0, 0, 1);
-      const slipGate = THREE.MathUtils.clamp((absDriftDeg - 4.0) / 16.0, 0, 1);
-      const blendTarget = movingFwd ? speedGate * THREE.MathUtils.lerp(0.04, 0.24, slipGate) : 0;
-      const blendRate = blendTarget > this._driftCamBlend ? 6.0 : 4.6;
+      const slipGate = THREE.MathUtils.clamp((absDriftDeg - 4.0) / 14.0, 0, 1);
+      const blendTarget = movingFwd ? speedGate * THREE.MathUtils.lerp(0.06, 0.40, slipGate) : 0;
+      const blendRate = blendTarget > this._driftCamBlend ? 7.2 : 4.8;
       this._driftCamBlend = THREE.MathUtils.lerp(this._driftCamBlend, blendTarget, 1 - Math.exp(-blendRate * dt));
 
       this._chaseDir.set(this._fwd.x, this._fwd.y * 0.25, this._fwd.z);
@@ -110,18 +115,41 @@ export class CameraController {
 
       // Elastic launch pullback, nitro stretch & heavy-braking forward press
       const squat = THREE.MathUtils.clamp(this._longG * 0.44, -0.52, 0.72) + (boosting ? 0.42 : 0) + this._driftCamBlend * 0.22;
-      const dist = (mob ? THREE.MathUtils.lerp(6.05, 6.55, speedNorm) : THREE.MathUtils.lerp(6.1, 6.8, speedNorm) - (isUltraWide ? 0.45 : 0)) + squat;
-      const height = (mob ? THREE.MathUtils.lerp(2.08, 1.96, speedNorm) : THREE.MathUtils.lerp(1.9, 1.82, speedNorm))
+      const dist = (mob ? THREE.MathUtils.lerp(6.55, 6.75, speedNorm) : THREE.MathUtils.lerp(6.1, 6.8, speedNorm) - (isUltraWide ? 0.45 : 0)) + squat;
+      const height = (mob ? THREE.MathUtils.lerp(2.26, 1.94, speedNorm) : THREE.MathUtils.lerp(1.9, 1.82, speedNorm))
         - THREE.MathUtils.clamp(this._longG * 0.075, -0.12, 0.10) + this._driftCamBlend * 0.06;
       this._targetPos.copy(basePos)
         .addScaledVector(this._smoothChaseDir, -dist)
-        .addScaledVector(this._chaseRight, THREE.MathUtils.clamp(this._latG * 0.16, -0.32, 0.32));
+        .addScaledVector(this._chaseRight, THREE.MathUtils.clamp(this._latG * 0.18, -0.36, 0.36));
       this._targetPos.y = basePos.y + height;
 
-      // Keep look target smoothly aimed toward the apex ahead during drift slides
-      this._lookDir.copy(this._fwd).lerp(this._smoothChaseDir, 0.30 * this._driftCamBlend).normalize();
-      this._targetLook.copy(basePos).addScaledVector(this._lookDir, 7.6).addScaledVector(this._right, this._apexLead);
-      this._targetLook.y = basePos.y + (mob ? -1.48 : 0.72) + THREE.MathUtils.clamp(this._longG * 0.18, -0.26, 0.15);
+      // Keep chase camera inside track guardrails & above terrain so stationary/spun cars are never occluded by walls
+      if (groundProvider) {
+        const camProj = groundProvider(this._targetPos.x, this._targetPos.z, carPhys.trackHint ?? -1, 0);
+        if (camProj) {
+          if (camProj.wallOffset && camProj.sample) {
+            const maxCamLat = camProj.wallOffset - 0.65;
+            const absCamLat = Math.abs(camProj.lateral);
+            if (absCamLat > maxCamLat) {
+              const sgn = Math.sign(camProj.lateral);
+              const pen = absCamLat - maxCamLat;
+              this._targetPos.x -= camProj.sample.right.x * sgn * pen;
+              this._targetPos.z -= camProj.sample.right.z * sgn * pen;
+              this._targetPos.y += THREE.MathUtils.clamp(pen * 0.18, 0, 0.45);
+            }
+          }
+          if (Number.isFinite(camProj.height)) {
+            this._targetPos.y = Math.max(this._targetPos.y, camProj.height + 0.9);
+          }
+        }
+      }
+
+      // Keep look target smoothly aimed toward the apex ahead during drift slides; pitch slightly lower at 0 km/h on mobile to clear bottom HUD
+      this._lookDir.copy(this._fwd).lerp(this._smoothChaseDir, 0.52 * this._driftCamBlend).normalize();
+      const lookFwd = mob ? THREE.MathUtils.lerp(6.8, 7.6, speedNorm) : 7.6;
+      const lookY = mob ? THREE.MathUtils.lerp(-1.12, -0.18, speedNorm) : 0.72;
+      this._targetLook.copy(basePos).addScaledVector(this._lookDir, lookFwd).addScaledVector(this._right, this._apexLead);
+      this._targetLook.y = basePos.y + lookY + THREE.MathUtils.clamp(this._longG * 0.18, -0.26, 0.15);
 
       this.currentPos.lerp(this._targetPos, 1 - Math.exp(-10.5 * dt));
       this.currentLook.lerp(this._targetLook, 1 - Math.exp(-14.5 * dt));

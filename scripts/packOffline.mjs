@@ -53,6 +53,15 @@ const assetEntries = [
   ['textures/grass_rough.webp', 'image/webp'],
   ['textures/gravel_albedo.webp', 'image/webp'],
   ['textures/gravel_normal.webp', 'image/webp'],
+  ['models/coastal/pit_complex.glb', 'model/gltf-binary'],
+  ['models/coastal/tech_station.glb', 'model/gltf-binary'],
+  ['models/coastal/start_gantry.glb', 'model/gltf-binary'],
+  ['models/coastal/coastal_bridge.glb', 'model/gltf-binary'],
+  ['models/coastal/coastal_lighthouse.glb', 'model/gltf-binary'],
+  ['models/coastal/coastal_yacht.glb', 'model/gltf-binary'],
+  ['models/coastal/coastal_sailboat.glb', 'model/gltf-binary'],
+  ['models/coastal/coastal_palm.glb', 'model/gltf-binary'],
+  ['models/coastal/timing_tower.glb', 'model/gltf-binary'],
 ];
 
 const assetMap = {};

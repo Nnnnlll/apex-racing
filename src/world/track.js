@@ -44,6 +44,8 @@ function buildRoadWithGroove(samples, sampleCount, halfWidth, ds) {
   const pos = new Float32Array(rows * nc * 3), norm = new Float32Array(rows * nc * 3);
   const col = new Float32Array(rows * nc * 3), uv = new Float32Array(rows * nc * 2);
   const grooveAttr = new Float32Array(rows * nc);
+  const edgeAttr = new Float32Array(rows * nc);
+  const brakeAttr = new Float32Array(rows * nc);
   const idx = new Uint32Array(sampleCount * (nc - 1) * 6);
 
   for (let i = 0; i < rows; i++) {
@@ -57,12 +59,17 @@ function buildRoadWithGroove(samples, sampleCount, halfWidth, ds) {
       norm[p3] = s.normal.x; norm[p3 + 1] = s.normal.y; norm[p3 + 2] = s.normal.z;
       uv[u2] = u * uSpan; uv[u2 + 1] = i * vStep;
       const d = u - uLine;
-      const groove01 = THREE.MathUtils.clamp(Math.exp(-(d * d) / 0.046) * (0.40 + 0.60 * load), 0, 1);
+      const groove01 = THREE.MathUtils.clamp(Math.exp(-(d * d) / 0.048) * (0.42 + 0.58 * load), 0, 1);
       grooveAttr[vi] = groove01;
-      const grooveDark = groove01 * 0.18;
-      const dust = (c === 0 || c === nc - 1) ? 0.085 : (c === 1 || c === nc - 2) ? 0.028 : 0;
-      const sh = THREE.MathUtils.clamp(1.0 - grooveDark + dust * 0.5, 0.78, 1.06);
-      col[p3] = sh * (1 + dust * 0.68); col[p3 + 1] = sh * (1 + dust * 0.32); col[p3 + 2] = sh * (1 - dust * 0.36);
+      // Outer-edge proximity (0 in center, 1 at asphalt edge) for organic dirt/gravel bleed
+      edgeAttr[vi] = THREE.MathUtils.clamp((Math.abs(u - 0.5) - 0.34) / 0.16, 0, 1);
+      // Heavy braking zone rubber buildup approaching corners
+      const brake01 = THREE.MathUtils.clamp(brakeZ * 0.68 * Math.exp(-(d * d) / 0.055), 0, 1);
+      brakeAttr[vi] = brake01;
+      const grooveDark = groove01 * 0.22 + brake01 * 0.16;
+      const dust = (c === 0 || c === nc - 1) ? 0.12 : (c === 1 || c === nc - 2) ? 0.042 : 0;
+      const sh = THREE.MathUtils.clamp(1.0 - grooveDark + dust * 0.45, 0.68, 1.06);
+      col[p3] = sh * (1 + dust * 0.72); col[p3 + 1] = sh * (1 + dust * 0.34); col[p3 + 2] = sh * (1 - dust * 0.38);
     }
   }
   let io = 0;
@@ -76,6 +83,8 @@ function buildRoadWithGroove(samples, sampleCount, halfWidth, ds) {
   geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   geo.setAttribute('aGroove', new THREE.BufferAttribute(grooveAttr, 1));
+  geo.setAttribute('aEdge', new THREE.BufferAttribute(edgeAttr, 1));
+  geo.setAttribute('aBrake', new THREE.BufferAttribute(brakeAttr, 1));
   geo.setIndex(new THREE.BufferAttribute(idx, 1));
   return geo;
 }
@@ -233,7 +242,7 @@ function buildVergeGeo(trackData) {
         pos[p3] = wx; pos[p3 + 1] = wy; pos[p3 + 2] = wz;
         norm[p3] = tmpN.x; norm[p3 + 1] = tmpN.y; norm[p3 + 2] = tmpN.z;
         uv[u2] = wx / uvDiv; uv[u2 + 1] = wz / uvDiv;
-        seamAttr[vi] = isCity ? 0 : (absLat <= rOut ? 1.0 : 1.0 - smoothstep(rOut, rOut + 1.45, absLat));
+        seamAttr[vi] = isCity ? 0 : (absLat <= rOut ? 1.0 : 1.0 - smoothstep(rOut, rOut + 2.85, absLat));
 
         if (isAlpine) {
           cTmp.set(wy > 38 ? '#bcc8b0' : '#acc0a2');
@@ -381,40 +390,69 @@ export function buildTrack(def, textures, options = {}) {
   const group = new THREE.Group(); group.name = `track_${def.id}`;
   const isRain = !!options.isRain;
 
-  const roadSpecUniform = { value: isRain ? 1.0 : 0.58 };
+  const roadSpecUniform = { value: isRain ? 1.25 : 0.78 };
+  const roadRainUniform = { value: isRain ? 1.0 : 0.0 };
   const roadMat = new THREE.MeshStandardMaterial({
-    color: isRain ? 0x8e96a2 : 0xd6d4ce,
+    color: isRain ? 0x8a929e : 0xe0ded8,
     map: textures.asphaltColor,
     roughnessMap: isRain && textures.wetAsphaltRoughness ? textures.wetAsphaltRoughness : textures.asphaltRoughness,
     normalMap: textures.asphaltNormal,
-    normalScale: new THREE.Vector2(0.86, 0.86),
-    roughness: isRain ? 0.58 : 1.0,
-    metalness: isRain ? 0.05 : 0.0,
-    envMapIntensity: isRain ? 0.50 : 0.32,
+    normalScale: new THREE.Vector2(1.38, 1.38),
+    roughness: isRain ? 0.62 : 1.0,
+    metalness: isRain ? 0.06 : 0.0,
+    envMapIntensity: isRain ? 0.92 : 0.42,
     vertexColors: true,
   });
-  roadMat.customProgramCacheKey = () => 'apex_road_mat_pbr_v2';
+  roadMat.customProgramCacheKey = () => 'apex_road_mat_pbr_v5';
   roadMat.onBeforeCompile = (shader) => {
     shader.uniforms.uRoadSpecScale = roadSpecUniform;
+    shader.uniforms.uRainWet = roadRainUniform;
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float aGroove;\nvarying float vGroove;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGroove = aGroove;');
+      .replace('#include <common>', '#include <common>\nattribute float aGroove;\nattribute float aEdge;\nattribute float aBrake;\nvarying float vGroove;\nvarying float vEdge;\nvarying float vBrake;\nvarying vec3 vRoadWp;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGroove = aGroove;\nvEdge = aEdge;\nvBrake = aBrake;\nvRoadWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
 uniform float uRoadSpecScale;
+uniform float uRainWet;
 varying float vGroove;
+varying float vEdge;
+varying float vBrake;
+varying vec3 vRoadWp;
 const mat2 kRoadRot = mat2( 0.80, -0.60, 0.60, 0.80 );
-const mat2 kRoadRotInv = mat2( 0.80, 0.60, -0.60, 0.80 );`
+const mat2 kRoadRotInv = mat2( 0.80, 0.60, -0.60, 0.80 );
+float roadH2( vec2 p ) { p = fract( p * vec2( 127.1, 311.7 ) ); p += dot( p, p + 34.5 ); return fract( p.x * p.y ); }
+float roadN2( vec2 p ) {
+  vec2 i = floor( p ), f = fract( p ); f = f * f * ( 3.0 - 2.0 * f );
+  return mix( mix( roadH2( i ), roadH2( i + vec2( 1.0, 0.0 ) ), f.x ),
+              mix( roadH2( i + vec2( 0.0, 1.0 ) ), roadH2( i + vec2( 1.0, 1.0 ) ), f.x ), f.y );
+}`
       )
       .replace(
         '#include <map_fragment>',
         `#ifdef USE_MAP
   vec4 sampledDiffuseColor = texture2D( map, vMapUv );
-  vec2 roadMacroUv = kRoadRot * ( vMapUv * 0.19 ) + vec2( 0.37, 0.71 );
+  vec2 roadMacroUv = kRoadRot * ( vMapUv * 0.17 ) + vec2( 0.37, 0.71 );
   float roadMacroLuma = dot( texture2D( map, roadMacroUv ).rgb, vec3( 0.3333 ) );
-  sampledDiffuseColor.rgb *= clamp( 1.0 + ( roadMacroLuma - 0.125 ) * 1.05, 0.86, 1.14 );
+  // World-space weathered tarmac patches & paving joint tonal variation
+  float patchN = roadN2( vRoadWp.xz * 0.045 ) * 0.60 + roadN2( vRoadWp.xz * 0.16 + vec2( 3.1, 7.7 ) ) * 0.40;
+  float fineWear = roadN2( vRoadWp.xz * 0.85 );
+  sampledDiffuseColor.rgb *= clamp( 0.86 + ( patchN - 0.5 ) * 0.28 + ( roadMacroLuma - 0.14 ) * 1.15, 0.74, 1.18 );
+  // Darkened rubbered-in racing line + heavy braking zone dual rubber streaks
+  float brakeStripes = 0.55 + 0.45 * sin( vMapUv.x * 16.0 + fineWear * 2.4 );
+  float rubberMask = clamp( vGroove * 0.22 + vBrake * 0.26 * brakeStripes, 0.0, 0.46 );
+  sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, sampledDiffuseColor.rgb * vec3( 0.46, 0.46, 0.48 ), rubberMask );
+  // Organic sand/gravel/dust marbles bleeding irregularly onto outer asphalt edge (dissolves ruler-straight edge!)
+  float edgeNoise = roadN2( vRoadWp.xz * 0.38 ) * 0.54 + roadN2( vRoadWp.xz * 1.55 ) * 0.30 + roadN2( vRoadWp.xz * 4.2 ) * 0.16;
+  float edgeDirt = smoothstep( 0.14, 0.88, vEdge + ( edgeNoise - 0.5 ) * 0.68 );
+  float lipGravel = smoothstep( 0.62, 0.98, vEdge + ( edgeNoise - 0.46 ) * 0.42 );
+  vec3 edgeDustCol = vec3( 0.56, 0.51, 0.43 ) * ( 0.78 + 0.40 * fineWear );
+  sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, edgeDustCol, clamp( edgeDirt * 0.48 + lipGravel * 0.34, 0.0, 0.78 ) );
+  // World-space standing rain puddles darken damp asphalt locally
+  float pNoise = roadN2( vRoadWp.xz * 0.055 ) * 0.62 + roadN2( vRoadWp.xz * 0.17 + vec2( 4.2, 1.9 ) ) * 0.38;
+  float rainPuddle = smoothstep( 0.47, 0.70, pNoise + ( 0.06 - vEdge * 0.16 ) ) * uRainWet;
+  sampledDiffuseColor.rgb *= mix( 1.0, 0.76, uRainWet * 0.65 + rainPuddle * 0.35 );
   diffuseColor *= sampledDiffuseColor;
 #endif`
       )
@@ -423,17 +461,27 @@ const mat2 kRoadRotInv = mat2( 0.80, 0.60, -0.60, 0.80 );`
         `float roughnessFactor = roughness;
 #ifdef USE_ROUGHNESSMAP
   float rghNear = texture2D( roughnessMap, vRoughnessMapUv ).g;
-  float rghMacro = texture2D( roughnessMap, kRoadRot * ( vRoughnessMapUv * 0.19 ) + vec2( 0.37, 0.71 ) ).g;
-  roughnessFactor *= mix( rghNear, rghMacro, 0.26 );
+  float rghMacro = texture2D( roughnessMap, kRoadRot * ( vRoughnessMapUv * 0.17 ) + vec2( 0.37, 0.71 ) ).g;
+  roughnessFactor *= mix( rghNear, rghMacro, 0.30 );
 #endif
-roughnessFactor = clamp( roughnessFactor * ( 1.0 - vGroove * 0.24 ), 0.42, 0.96 );`
+roughnessFactor = clamp( roughnessFactor * ( 1.0 - vGroove * 0.38 - vBrake * 0.16 ) + vEdge * 0.12, 0.30, 0.96 );
+if ( uRainWet > 0.01 ) {
+  float rPuddleN = roadN2( vRoadWp.xz * 0.055 ) * 0.62 + roadN2( vRoadWp.xz * 0.17 + vec2( 4.2, 1.9 ) ) * 0.38;
+  float rPuddle = smoothstep( 0.47, 0.70, rPuddleN + ( 0.06 - vEdge * 0.16 ) ) * uRainWet;
+  roughnessFactor = mix( roughnessFactor, 0.11, rPuddle * 0.92 );
+}`
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#ifdef USE_NORMALMAP_TANGENTSPACE
   vec3 mapN = texture2D( normalMap, vNormalMapUv ).xyz * 2.0 - 1.0;
-  vec3 mapNMacro = texture2D( normalMap, kRoadRot * ( vNormalMapUv * 0.19 ) + vec2( 0.37, 0.71 ) ).xyz * 2.0 - 1.0;
-  mapN.xy = mix( mapN.xy, kRoadRotInv * mapNMacro.xy, 0.28 ) * normalScale;
+  vec3 mapNMacro = texture2D( normalMap, kRoadRot * ( vNormalMapUv * 0.17 ) + vec2( 0.37, 0.71 ) ).xyz * 2.0 - 1.0;
+  mapN.xy = mix( mapN.xy, kRoadRotInv * mapNMacro.xy, 0.30 ) * normalScale;
+  if ( uRainWet > 0.01 ) {
+    float nPuddleN = roadN2( vRoadWp.xz * 0.055 ) * 0.62 + roadN2( vRoadWp.xz * 0.17 + vec2( 4.2, 1.9 ) ) * 0.38;
+    float nPuddle = smoothstep( 0.47, 0.70, nPuddleN + ( 0.06 - vEdge * 0.16 ) ) * uRainWet;
+    mapN.xy *= mix( 1.0, 0.08, nPuddle );
+  }
   normal = normalize( tbn * mapN );
 #else
   #include <normal_fragment_maps>
@@ -451,29 +499,94 @@ roughnessFactor = clamp( roughnessFactor * ( 1.0 - vGroove * 0.24 ), 0.42, 0.96 
   const rOut = halfWidth + runoff;
   const maxB = rOut + 6.0;
   const runoffTintHex = def.theme === 'city' ? 0x4b5159 : 0xd8d0c0;
-  const runoffGeo = mergeTwo(
-    buildRibbon(samples, sampleCount, (s, si) => {
-      const yOut = getGroundAt(s.pos.x - s.right.x * rOut, s.pos.z - s.right.z * rOut, si).height - (s.pos.y - s.right.y * rOut);
-      return [-rOut, -halfWidth + 0.08, yOut, -0.020];
-    }, ds / 3.5, 1, 3.5),
-    buildRibbon(samples, sampleCount, (s, si) => {
-      const yOut = getGroundAt(s.pos.x + s.right.x * rOut, s.pos.z + s.right.z * rOut, si).height - (s.pos.y + s.right.y * rOut);
-      return [halfWidth - 0.08, rOut, -0.020, yOut];
-    }, ds / 3.5, 1, 3.5)
-  );
-  const runoffMesh = new THREE.Mesh(
-    runoffGeo,
-    new THREE.MeshStandardMaterial({
-      map: textures.gravelColor,
-      normalMap: textures.gravelNormal,
-      normalScale: new THREE.Vector2(0.80, 0.80),
-      color: runoffTintHex,
-      roughness: isRain ? 0.64 : 0.88,
-      metalness: 0.0,
-      envMapIntensity: isRain ? 0.36 : 0.22,
-      polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
-    })
-  );
+  // Multi-column runoff geometry (5 lateral columns per side) for crisp tarmac shoulder apron + raked gravel trap!
+  const buildRunoffMultiCol = (side) => {
+    const colFrac = [0.0, 0.14, 0.36, 0.68, 1.0];
+    const nc = colFrac.length, rows = sampleCount + 1;
+    const pos = new Float32Array(rows * nc * 3), norm = new Float32Array(rows * nc * 3);
+    const uv = new Float32Array(rows * nc * 2), innerAttr = new Float32Array(rows * nc);
+    const idx = new Uint32Array(sampleCount * (nc - 1) * 6);
+    const startLat = halfWidth - 0.08, spanLat = rOut - startLat;
+    for (let i = 0; i < rows; i++) {
+      const si = i % sampleCount, s = samples[si];
+      const yOut = getGroundAt(s.pos.x + s.right.x * side * rOut, s.pos.z + s.right.z * side * rOut, si).height - (s.pos.y + s.right.y * side * rOut);
+      for (let c = 0; c < nc; c++) {
+        const f = colFrac[c];
+        const absLat = startLat + f * spanLat;
+        const lat = side * absLat;
+        const dy = -0.020 * (1 - f) + yOut * f;
+        const vi = i * nc + c, p3 = vi * 3, u2 = vi * 2;
+        const wx = s.pos.x + s.right.x * lat, wy = s.pos.y + s.right.y * lat + dy, wz = s.pos.z + s.right.z * lat;
+        pos[p3] = wx; pos[p3 + 1] = wy; pos[p3 + 2] = wz;
+        norm[p3] = s.normal.x; norm[p3 + 1] = s.normal.y; norm[p3 + 2] = s.normal.z;
+        uv[u2] = wx / 2.6; uv[u2 + 1] = wz / 2.6;
+        // Crisp 0.50m inner tarmac/concrete shoulder apron -> 0.0 in gravel trap (no blurry 1.5m airbrush smear!)
+        innerAttr[vi] = f <= 0.14 ? (1.0 - f / 0.14 * 0.35) : Math.max(0, 1.0 - (f - 0.14) / 0.22) * 0.65;
+      }
+    }
+    let io = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      for (let c = 0; c < nc - 1; c++) {
+        const a = i * nc + c, b = a + 1, cc = a + nc, d = cc + 1;
+        if (side > 0) { idx[io++] = a; idx[io++] = b; idx[io++] = cc; idx[io++] = b; idx[io++] = d; idx[io++] = cc; }
+        else { idx[io++] = a; idx[io++] = cc; idx[io++] = b; idx[io++] = b; idx[io++] = cc; idx[io++] = d; }
+      }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(norm, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setAttribute('aRunInner', new THREE.BufferAttribute(innerAttr, 1));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    return geo;
+  };
+  const runoffGeo = mergeTwo(buildRunoffMultiCol(-1), buildRunoffMultiCol(1));
+  const runoffMat = new THREE.MeshStandardMaterial({
+    map: textures.gravelColor,
+    normalMap: textures.gravelNormal,
+    normalScale: new THREE.Vector2(1.65, 1.65),
+    color: runoffTintHex,
+    roughness: isRain ? 0.60 : 0.92,
+    metalness: 0.0,
+    envMapIntensity: isRain ? 0.34 : 0.20,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+  });
+  runoffMat.customProgramCacheKey = () => 'apex_runoff_layered_v2';
+  runoffMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aRunInner;\nvarying float vRunInner;\nvarying vec3 vRunWp;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvRunInner = aRunInner;\nvRunWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+varying float vRunInner;
+varying vec3 vRunWp;
+float runH2( vec2 p ) { p = fract( p * vec2( 127.1, 311.7 ) ); p += dot( p, p + 34.5 ); return fract( p.x * p.y ); }
+float runN2( vec2 p ) {
+  vec2 i = floor( p ), f = fract( p ); f = f * f * ( 3.0 - 2.0 * f );
+  return mix( mix( runH2( i ), runH2( i + vec2( 1.0, 0.0 ) ), f.x ),
+              mix( runH2( i + vec2( 0.0, 1.0 ) ), runH2( i + vec2( 1.0, 1.0 ) ), f.x ), f.y );
+}`)
+      .replace('#include <map_fragment>', `#ifdef USE_MAP
+  vec4 sampledDiffuseColor = texture2D( map, vMapUv );
+  vec2 farU = vec2( vMapUv.x * 0.27 - vMapUv.y * 0.19, vMapUv.x * 0.19 + vMapUv.y * 0.27 );
+  vec3 farCol = texture2D( map, farU ).rgb;
+  sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, farCol, 0.16 );
+  // Organic gravel trap patches, damp dark depressions, and scattered tire drag ruts
+  float macroG = runN2( vRunWp.xz * 0.08 ) * 0.6 + runN2( vRunWp.xz * 0.32 ) * 0.4;
+  float fineG = runN2( vRunWp.xz * 1.65 ) * 0.6 + runN2( vRunWp.xz * 4.4 ) * 0.4;
+  float tireRut = smoothstep( 0.66, 0.84, runN2( vRunWp.xz * vec2( 0.18, 0.55 ) ) ) * 0.22;
+  sampledDiffuseColor.rgb *= ( 0.78 + macroG * 0.36 ) * ( 1.0 - tireRut );
+  // Crisp crushed-limestone micro-pebble grain + raked FIA gravel trap furrows
+  float pebbleGrain = ( runN2( vRunWp.xz * 7.5 ) - 0.5 ) * 0.24 + ( fineG - 0.5 ) * 0.18;
+  sampledDiffuseColor.rgb *= ( 1.0 + pebbleGrain );
+  // Crisp weathered concrete/tarmac drainage apron along inner 0.48m edge with organic pebble scatter
+  float innerFeather = smoothstep( 0.52, 0.92, vRunInner + ( fineG - 0.5 ) * 0.28 );
+  vec3 apronCol = vec3( 0.27, 0.27, 0.28 ) * ( 0.84 + 0.32 * fineG );
+  sampledDiffuseColor.rgb = mix( sampledDiffuseColor.rgb, apronCol, innerFeather * 0.74 );
+  diffuseColor *= sampledDiffuseColor;
+#endif`);
+  };
+  const runoffMesh = new THREE.Mesh(runoffGeo, runoffMat);
   runoffMesh.receiveShadow = true; runoffMesh.name = 'runoff_surface'; group.add(runoffMesh);
 
   const vergeGeo = buildVergeGeo(trackData);
@@ -481,23 +594,51 @@ roughnessFactor = clamp( roughnessFactor * ( 1.0 - vGroove * 0.24 ), 0.42, 0.96 
     ? new THREE.MeshStandardMaterial({
       color: 0x3b3f45, map: textures.asphaltColor, roughness: 0.78, metalness: 0.08, vertexColors: true,
     })
-    : createGrassSurfaceMaterial(textures, { hasSeam: true, gravelTintHex: runoffTintHex });
+    : createGrassSurfaceMaterial(textures, { hasSeam: true, gravelTintHex: runoffTintHex, isCoastal: def.theme === 'coastal', seaLevel: def.seaLevel ?? -3.2 });
   const vergeMesh = new THREE.Mesh(vergeGeo, vergeMat);
   vergeMesh.receiveShadow = true; vergeMesh.name = 'inner_verge'; group.add(vergeMesh);
 
   const curbGeo = buildCurbGeometry(samples, sampleCount, halfWidth, 1.25, getCrossSectionOffset, getCrossSectionNormalTilt);
   if (curbGeo) {
     const cm = new THREE.Mesh(curbGeo, new THREE.MeshStandardMaterial({
-      map: textures.curbColor, normalMap: textures.curbNormal, roughness: isRain ? 0.50 : 0.86,
+      map: textures.curbColor, normalMap: textures.curbNormal, normalScale: new THREE.Vector2(1.35, 1.35), roughness: isRain ? 0.46 : 0.78,
       metalness: 0.02, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
     }));
     cm.receiveShadow = true; cm.name = 'curb_surface'; group.add(cm);
   }
 
+  const edgeMat = new THREE.MeshStandardMaterial({
+    color: 0xd2cec4,
+    roughness: 0.88,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  });
+  edgeMat.customProgramCacheKey = () => 'apex_worn_edgeline_v1';
+  edgeMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vEdgeWp;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvEdgeWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+varying vec3 vEdgeWp;
+float edH2( vec2 p ) { p = fract( p * vec2( 127.1, 311.7 ) ); p += dot( p, p + 34.5 ); return fract( p.x * p.y ); }
+float edN2( vec2 p ) {
+  vec2 i = floor( p ), f = fract( p ); f = f * f * ( 3.0 - 2.0 * f );
+  return mix( mix( edH2( i ), edH2( i + vec2( 1.0, 0.0 ) ), f.x ),
+              mix( edH2( i + vec2( 0.0, 1.0 ) ), edH2( i + vec2( 1.0, 1.0 ) ), f.x ), f.y );
+}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+float wChip = edN2( vEdgeWp.xz * 2.2 ) * 0.55 + edN2( vEdgeWp.xz * 7.5 ) * 0.45;
+float wScuff = edN2( vEdgeWp.xz * 0.25 + vec2( 5.1, 2.3 ) );
+diffuseColor.rgb *= ( 0.72 + 0.30 * wChip ) * mix( 0.62, 1.0, smoothstep( 0.22, 0.68, wScuff ) );
+diffuseColor.a *= smoothstep( 0.16, 0.52, wChip * 0.8 + wScuff * 0.35 );`);
+  };
   const edgeMesh = new THREE.Mesh(
     mergeTwo(buildRibbon(samples, sampleCount, () => [-halfWidth + 0.25, -halfWidth + 0.49, 0.01, 0.01], 0.1, 1),
       buildRibbon(samples, sampleCount, () => [halfWidth - 0.49, halfWidth - 0.25, 0.01, 0.01], 0.1, 1)),
-    new THREE.MeshStandardMaterial({ color: 0xeae8e1, roughness: 0.78, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 })
+    edgeMat
   );
   edgeMesh.receiveShadow = true; group.add(edgeMesh);
 
@@ -534,11 +675,34 @@ roughnessFactor = clamp( roughnessFactor * ( 1.0 - vGroove * 0.24 ), 0.42, 0.96 
       map: textures.barrierColor,
       normalMap: textures.barrierNormal || null,
       normalScale: new THREE.Vector2(0.85, 0.85),
-      color: def.theme === 'city' ? 0xd0d6de : 0xc8cfd8,
-      roughness: 0.42, metalness: 0.55,
+      color: def.theme === 'city' ? 0xd0d6de : 0xd8dce0,
+      roughness: 0.50, metalness: 0.26,
+      envMapIntensity: 0.48,
     })
   );
   barrierMesh.receiveShadow = true; group.add(barrierMesh);
+  if (def.theme !== 'city') {
+    const postGeo = new THREE.BoxGeometry(0.14, wallH + 0.48, 0.16);
+    const postMat = new THREE.MeshStandardMaterial({ color: 0x767d85, roughness: 0.62, metalness: 0.32 });
+    const postMatrices = [], pDummy = new THREE.Object3D();
+    for (let k = 0; k < sampleCount; k += 2) {
+      const s = samples[k];
+      for (const sd of [-1, 1]) {
+        const pOff = sd * (wallOffset + 0.42);
+        const clamped = Math.max(-maxB, Math.min(maxB, pOff));
+        pDummy.position.set(s.pos.x + s.right.x * pOff, s.pos.y + s.right.y * clamped + wallYOff + (wallH + 0.22) * 0.5, s.pos.z + s.right.z * pOff);
+        pDummy.rotation.set(0, Math.atan2(s.tangent.x, s.tangent.z), 0);
+        pDummy.updateMatrix();
+        postMatrices.push(pDummy.matrix.clone());
+      }
+    }
+    const postInst = new THREE.InstancedMesh(postGeo, postMat, postMatrices.length);
+    for (let i = 0; i < postMatrices.length; i++) postInst.setMatrixAt(i, postMatrices[i]);
+    postInst.instanceMatrix.needsUpdate = true;
+    postInst.receiveShadow = true;
+    postInst.name = 'guardrail_posts';
+    group.add(postInst);
+  }
 
   const wallBaseMesh = new THREE.Mesh(
     mergeTwo(
@@ -575,12 +739,13 @@ roughnessFactor = clamp( roughnessFactor * ( 1.0 - vGroove * 0.24 ), 0.42, 0.96 
 
   function setWetness(wet) {
     const rain = !!wet;
-    roadSpecUniform.value = rain ? 1.0 : 0.58;
-    roadMat.roughness = rain ? 0.58 : 1.0;
-    roadMat.metalness = rain ? 0.05 : 0.0;
-    roadMat.envMapIntensity = rain ? 0.50 : 0.32;
+    roadSpecUniform.value = rain ? 1.25 : 0.58;
+    roadRainUniform.value = rain ? 1.0 : 0.0;
+    roadMat.roughness = rain ? 0.62 : 1.0;
+    roadMat.metalness = rain ? 0.06 : 0.0;
+    roadMat.envMapIntensity = rain ? 0.92 : 0.32;
     roadMat.roughnessMap = rain && textures.wetAsphaltRoughness ? textures.wetAsphaltRoughness : textures.asphaltRoughness;
-    roadMat.color.setHex(rain ? 0x8e96a2 : 0xd6d4ce);
+    roadMat.color.setHex(rain ? 0x8a929e : 0xd6d4ce);
     roadMat.needsUpdate = true;
   }
 

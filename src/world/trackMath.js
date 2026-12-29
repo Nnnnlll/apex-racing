@@ -98,6 +98,24 @@ export function createTrackData(def) {
     }
   }
 
+  for (let i = 0; i < sampleCount; i++) samples[i].tireWallSide = 0;
+  if (def.theme === 'coastal') {
+    let cStart = -1, cSign = 0;
+    for (let i = 30; i < sampleCount - 30; i++) {
+      const c = samples[i].curvature;
+      const sharp = Math.abs(c) > 1 / 128;
+      if (sharp && (cStart < 0 || Math.sign(c) !== cSign)) {
+        cStart = i; cSign = Math.sign(c);
+      } else if ((!sharp || i === sampleCount - 31) && cStart >= 0) {
+        if (i - cStart >= 5) {
+          const outer = cSign > 0 ? 1 : -1;
+          for (let k = cStart; k < i; k++) samples[k].tireWallSide = outer;
+        }
+        cStart = -1; cSign = 0;
+      }
+    }
+  }
+
   const cellSize = 20, grid = new Map(), cellKey = (cx, cz) => (cx + 2000) * 8192 + (cz + 2000);
   for (let i = 0; i < sampleCount; i++) {
     const p = samples[i].pos, key = cellKey(Math.floor(p.x / cellSize), Math.floor(p.z / cellSize));
@@ -339,8 +357,8 @@ export function createTrackData(def) {
       const k = samples[(baseIdx + st) % sampleCount].curvature, ak = Math.abs(k);
       if (ak > peakAbsK) { peakAbsK = ak; peakK = k; peakStep = st; }
     }
-    if (peakAbsK <= 1 / 175) return null;
-    const sev = peakAbsK > 1 / 90 ? 3 : peakAbsK > 1 / 125 ? 2 : 1;
+    if (peakAbsK <= 1 / 115) return null;
+    const sev = peakAbsK > 1 / 42 ? 3 : peakAbsK > 1 / 64 ? 2 : 1;
     _cornerOut.dir = peakK > 0 ? -1 : 1; _cornerOut.severity = sev;
     _cornerOut.label = peakK > 0 ? LABELS_L[sev] : LABELS_R[sev];
     _cornerOut.gear = sev === 3 ? 2 : sev === 2 ? 3 : 4;

@@ -268,6 +268,38 @@ button:focus-visible, input:focus-visible { outline: 1px solid var(--accent); ou
 .hud-replay-tag.visible { display: inline-flex; }
 .hud-replay-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 
+/* Replay Mode Clean HUD & Control Bar */
+.hud-root.is-replay .hud-top-left,
+.hud-root.is-replay .hud-tr-wrap,
+.hud-root.is-replay .hud-minimap-panel,
+.hud-root.is-replay .hud-telemetry-panel,
+.hud-root.is-replay .hud-cluster-panel,
+.hud-root.is-replay .hud-center,
+.hud-root.is-replay .touch-controls { display: none !important; }
+.hud-root.is-replay .hud-replay-tag { display: inline-flex; }
+.hud-replay-bar {
+  position: fixed; left: 50%; bottom: max(14px, calc(env(safe-area-inset-bottom) + 10px)); transform: translateX(-50%);
+  display: none; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 999px;
+  width: min(520px, calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  background: rgba(10, 13, 19, 0.78); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);
+  border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: auto; z-index: 18;
+}
+.hud-root.is-replay .hud-replay-bar { display: flex; }
+.hud-replay-btn {
+  min-height: 34px; padding: 0 13px; border-radius: 999px; flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.09); border: 1px solid rgba(255, 255, 255, 0.16);
+  font-family: var(--font-hud); font-size: 12px; font-weight: 600; color: var(--text);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.hud-replay-btn:hover, .hud-replay-btn:active { background: rgba(255, 255, 255, 0.18); border-color: rgba(255, 255, 255, 0.34); }
+.hud-replay-btn.is-exit { background: rgba(242, 76, 39, 0.88); border-color: #ff8f74; color: #fff; }
+.hud-replay-btn.is-exit:hover, .hud-replay-btn.is-exit:active { background: var(--accent); }
+.hud-replay-progress { flex: 1; min-width: 80px; display: flex; flex-direction: column; gap: 4px; }
+.hud-replay-track { width: 100%; height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.16); overflow: hidden; }
+.hud-replay-fill { width: 0%; height: 100%; background: var(--accent); border-radius: 999px; transition: width 80ms linear; }
+.hud-replay-time { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); text-align: center; font-variant-numeric: tabular-nums; }
+
 .hud-fps-badge {
   position: fixed; top: calc(max(16px, env(safe-area-inset-top)) + 64px); left: max(18px, env(safe-area-inset-left)); right: auto;
   padding: 4px 9px; border-radius: 999px; background: rgba(10, 13, 18, 0.72); backdrop-filter: var(--blur); -webkit-backdrop-filter: var(--blur);

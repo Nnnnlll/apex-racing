@@ -132,6 +132,12 @@ export class GameHUD {
         <div class="hud-banner hud-banner-wrong-way" id="hud-banner-wrong">逆行！请掉头</div>
       </div>
       <div class="hud-cam-toast" id="hud-cam-toast"></div>
+      <div class="hud-replay-bar" id="hud-replay-bar" aria-label="回放控制">
+        <button type="button" class="hud-replay-btn" id="hud-replay-toggle" data-replay-action="toggle" aria-label="暂停或继续回放">暂停</button>
+        <button type="button" class="hud-replay-btn" id="hud-replay-restart" data-replay-action="restart" aria-label="重新播放回放">重播</button>
+        <div class="hud-replay-progress"><div class="hud-replay-track"><div class="hud-replay-fill" id="hud-replay-fill"></div></div><span class="hud-replay-time" id="hud-replay-time">00:00 / 00:00</span></div>
+        <button type="button" class="hud-replay-btn is-exit" id="hud-replay-exit" data-replay-action="exit" aria-label="退出回放">退出回放</button>
+      </div>
       <div class="touch-controls" id="touch-controls">
         <div class="touch-tilt-badge" id="touch-tilt-badge">陀螺仪转向</div>
         <button type="button" class="touch-btn touch-free-btn touch-steer-btn touch-steer-left" id="touch-steer-left" data-btn-key="steerLeft" data-steer="left" aria-label="左转">
@@ -192,6 +198,8 @@ export class GameHUD {
       ersPct: q('#hud-ers-pct'), lights: q('#hud-lights-gantry'), go: q('#hud-go-flash'), elim: q('#hud-elim-pill'),
       corner: q('#hud-corner-alert'), callout: q('#hud-callout-pill'), bFalse: q('#hud-banner-false'),
       bBest: q('#hud-banner-best'), bWrong: q('#hud-banner-wrong'), toast: q('#hud-cam-toast'),
+      replayBar: q('#hud-replay-bar'), replayToggle: q('#hud-replay-toggle'),
+      replayFill: q('#hud-replay-fill'), replayTime: q('#hud-replay-time'),
       tBoost: q('#touch-boost'), tBoostRing: q('#touch-boost-ring'),
       touchWrap: q('#touch-controls'),
       edLabel: q('#editor-selected-label'),
@@ -458,6 +466,14 @@ export class GameHUD {
         this._actions[actMap[btn.dataset.action]]?.();
       });
     });
+
+    const replayActMap = { toggle: 'onReplayToggle', restart: 'onReplayRestart', exit: 'onReplayExit' };
+    this.root.querySelectorAll('#hud-replay-bar [data-replay-action]').forEach((btn) => {
+      listen(btn, 'click', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        this._actions[replayActMap[btn.dataset.replayAction]]?.();
+      });
+    });
   }
 
   _bindLayoutEditor() {
@@ -659,6 +675,41 @@ export class GameHUD {
   }
   show(visible) { this.root.classList.toggle('is-hidden', !visible); }
 
+  setReplayMode(on) {
+    const active = !!on;
+    this.root.classList.toggle('is-replay', active);
+    this.el.replay?.classList.toggle('visible', active);
+    this._c.replay = active;
+    if (active) {
+      this._resetTouchInputs?.();
+      for (const node of [this.el.lights, this.el.go, this.el.elim, this.el.corner, this.el.callout, this.el.bFalse, this.el.bBest, this.el.bWrong]) {
+        node?.classList.remove('visible');
+      }
+      this._c.lVis = this._c.goVis = this._c.elVis = this._c.cVis = this._c.coVis = this._c.fStart = this._c.bBest = this._c.wWay = false;
+      this._c.lit = 0;
+      this.elPods?.forEach((p) => p.classList.remove('on'));
+    }
+  }
+
+  updateReplay({ currentTime = 0, totalTime = 0, playing = true } = {}) {
+    const fmt = (sec) => {
+      const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+      return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    };
+    const pct = totalTime > 0 ? clamp((currentTime / totalTime) * 100, 0, 100) : 0;
+    if (this.el.replayFill) this.el.replayFill.style.width = `${pct.toFixed(1)}%`;
+    const timeTxt = `${fmt(currentTime)} / ${fmt(totalTime)}`;
+    if (this._c.rTime !== timeTxt && this.el.replayTime) {
+      this._c.rTime = timeTxt;
+      this.el.replayTime.textContent = timeTxt;
+    }
+    const togTxt = playing ? '暂停' : '播放';
+    if (this._c.rTog !== togTxt && this.el.replayToggle) {
+      this._c.rTog = togTxt;
+      this.el.replayToggle.textContent = togTxt;
+    }
+  }
+
   _initCanvases() {
     this.minimapW = 154; this.minimapH = 124;
     this.minimapCtx = setupCanvasDPR(this.minimapCanvas, this.minimapW, this.minimapH, false);
@@ -760,7 +811,11 @@ export class GameHUD {
     if (rm) {
       const lightsVis = rm.phase === 'countdown';
       setC('lVis', el.lights, 'visible', lightsVis);
-      if (lightsVis && c.lit !== rm.litLights) { c.lit = rm.litLights; this.elPods.forEach((p, i) => p.classList.toggle('on', i < rm.litLights)); }
+      if (lightsVis) {
+        if (c.lit !== rm.litLights) { c.lit = rm.litLights; this.elPods.forEach((p, i) => p.classList.toggle('on', i < rm.litLights)); }
+      } else if (c.lit) {
+        c.lit = 0; this.elPods.forEach((p) => p.classList.remove('on'));
+      }
       setC('goVis', el.go, 'visible', rm.goFlashTimer > 0);
       setC('fStart', el.bFalse, 'visible', !!rm.falseStart && (lightsVis || rm.goFlashTimer > 0));
       setC('bBest', el.bBest, 'visible', rm.bestLapBannerTimer > 0);

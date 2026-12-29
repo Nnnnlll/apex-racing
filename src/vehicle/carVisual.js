@@ -38,8 +38,8 @@ function getSharedGeos() {
   ]);
   _geos = {
     tailGeo: merge([
-      new THREE.RingGeometry(0.052, 0.090, 24).rotateX(-0.52).translate(-0.67, 0.81, 2.138),
-      new THREE.RingGeometry(0.052, 0.090, 24).rotateX(-0.52).translate(0.67, 0.81, 2.138),
+      new THREE.RingGeometry(0.052, 0.076, 24).rotateX(-0.12).rotateY(-0.14).translate(-0.755, 0.878, 2.092),
+      new THREE.RingGeometry(0.052, 0.076, 24).rotateX(-0.12).rotateY(0.14).translate(0.755, 0.878, 2.092),
       new THREE.BoxGeometry(0.42, 0.032, 0.028).translate(0, 0.90, 2.095),
     ]),
     headGeo: merge([new THREE.CircleGeometry(0.052, 10).rotateY(Math.PI + 0.18).rotateX(0.28).translate(-0.65, 0.64, -1.86), new THREE.CircleGeometry(0.052, 10).rotateY(Math.PI - 0.18).rotateX(0.28).translate(0.65, 0.64, -1.86)]),
@@ -161,11 +161,11 @@ export class CarVisual {
     const cloned = baseModel.clone(true); this.model = cloned; this.modelOffset.add(cloned);
     const gO = { transparent: this.isGhost, opacity: this.isGhost ? 0.36 : 1 };
     this.bodyMaterial = this.lowMaterial
-      ? new THREE.MeshStandardMaterial({ color: new THREE.Color(colorHex), metalness: 0.65, roughness: 0.34, envMapIntensity: 0.88, ...gO })
-      : new THREE.MeshPhysicalMaterial({ color: new THREE.Color(colorHex), metalness: 0.65, roughness: 0.36, clearcoat: 0.45, clearcoatRoughness: 0.24, envMapIntensity: 0.88, ...gO });
+      ? new THREE.MeshStandardMaterial({ color: new THREE.Color(colorHex), metalness: 0.60, roughness: 0.38, envMapIntensity: 0.72, ...gO })
+      : new THREE.MeshPhysicalMaterial({ color: new THREE.Color(colorHex), metalness: 0.56, roughness: 0.25, clearcoat: 0.92, clearcoatRoughness: 0.10, envMapIntensity: 1.05, ...gO });
     this.glassMaterial = this.lowMaterial
       ? new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.22, roughness: 0.22, envMapIntensity: 0.72, transparent: true, opacity: this.isGhost ? 0.22 : 0.56 })
-      : new THREE.MeshPhysicalMaterial({ color: 0x0f172a, metalness: 0.18, roughness: 0.22, clearcoat: 0.45, clearcoatRoughness: 0.24, envMapIntensity: 0.72, transparent: true, opacity: this.isGhost ? 0.22 : 0.52 });
+      : new THREE.MeshPhysicalMaterial({ color: 0x0c1524, metalness: 0.22, roughness: 0.14, clearcoat: 0.88, clearcoatRoughness: 0.08, envMapIntensity: 1.15, transparent: true, opacity: this.isGhost ? 0.22 : 0.54 });
     this.detailsMaterial = new THREE.MeshStandardMaterial({ color: 0xe6e8ec, metalness: 0.95, roughness: 0.22, transparent: this.isGhost, opacity: this.isGhost ? 0.32 : 1 });
     this.wheelVcMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, metalness: 0.14, roughness: 0.68, transparent: this.isGhost, opacity: this.isGhost ? 0.32 : 1 });
     this.wheelVcMaterial.customProgramCacheKey = () => 'wheel_vc_pbr';
@@ -241,7 +241,39 @@ export class CarVisual {
         const sm = new THREE.Mesh(geos.shadowGeo, new THREE.MeshBasicMaterial({ map: sTex, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
         sm.position.set(0, 0.025, 0.14); sm.renderOrder = 2; this.modelOffset.add(sm);
       }
+
+      // Soft red taillight / brake-light ground reflection decal behind rear bumper
+      if (typeof document !== 'undefined') {
+        const tCan = document.createElement('canvas');
+        tCan.width = tCan.height = 128;
+        const tCtx = tCan.getContext('2d');
+        const tGrad = tCtx.createRadialGradient(64, 48, 4, 64, 64, 60);
+        tGrad.addColorStop(0.0, 'rgba(255, 42, 24, 0.85)');
+        tGrad.addColorStop(0.42, 'rgba(220, 20, 14, 0.36)');
+        tGrad.addColorStop(1.0, 'rgba(180, 10, 8, 0.0)');
+        tCtx.fillStyle = tGrad;
+        tCtx.fillRect(0, 0, 128, 128);
+        const tailGlowTex = new THREE.CanvasTexture(tCan);
+        tailGlowTex.colorSpace = THREE.SRGBColorSpace;
+        this.tailGlowMat = new THREE.MeshBasicMaterial({
+          map: tailGlowTex,
+          transparent: true,
+          opacity: 0.0,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -3,
+          polygonOffsetUnits: -3,
+        });
+        this.tailGlowMesh = new THREE.Mesh(new THREE.PlaneGeometry(2.9, 2.7).rotateX(-Math.PI / 2), this.tailGlowMat);
+        this.tailGlowMesh.position.set(0, 0.045, 2.55);
+        this.tailGlowMesh.renderOrder = 3;
+        this.tailGlowMesh.visible = false;
+        this.modelOffset.add(this.tailGlowMesh);
+      }
     }
+    this._isNight = false;
+    this._isRain = false;
 
     this.headlights = [];
     if (this.isPlayer) {
@@ -258,6 +290,8 @@ export class CarVisual {
   setColor(hex) { this.bodyMaterial.color.set(hex); }
 
   setNightMode(isNight, isRain = false) {
+    this._isNight = !!isNight;
+    this._isRain = !!isRain;
     const on = !!(isNight || isRain);
     for (const s of this.headlights) s.intensity = isNight ? 4.8 : isRain ? 1.6 : 0;
     for (const m of this.headlightMeshes) m.visible = on;
@@ -278,21 +312,38 @@ export class CarVisual {
     if (this.isGhost) return;
 
     const tel = phys.telemetry;
-    if (tel.brake > 0.1) this.brakeGlowMat.color.setRGB(2.20, 0.08, 0.025);
+    const braking = tel.brake > 0.1;
+    if (braking) this.brakeGlowMat.color.setRGB(2.25, 0.09, 0.03);
     else this.brakeGlowMat.color.setRGB(0.95, 0.025, 0.02);
 
+    if (this.tailGlowMesh && this.tailGlowMat) {
+      const baseOp = this._isNight ? 0.34 : this._isRain ? 0.22 : 0.0;
+      const brakeOp = braking ? (this._isNight ? 0.78 : this._isRain ? 0.64 : 0.28) : baseOp;
+      this.tailGlowMesh.visible = brakeOp > 0.01 && !this.isShowroom;
+      this.tailGlowMat.opacity = brakeOp;
+    }
+
     const heat = tel.brakeHeat || 0, showR = heat > 0.08;
-    if (showR) { this.rotorGlowMat.opacity = Math.min(0.45, heat * 0.45); this.rotorGlowMat.color.setRGB(1.0 + heat * 0.65, 0.12 + heat * 0.25, 0.02 + heat * 0.05); }
+    if (showR) { this.rotorGlowMat.opacity = Math.min(0.62, heat * 0.62); this.rotorGlowMat.color.setRGB(1.15 + heat * 0.75, 0.15 + heat * 0.32, 0.02 + heat * 0.06); }
     for (let i = 0; i < this.rotorMeshes.length; i++) this.rotorMeshes[i].visible = showR;
 
     if (this.exhaustGroup) {
       const bf = tel.backfire || 0;
-      if (bf > 0.05 && !tel.boosting) {
+      if (tel.boosting) {
+        this._fxPhase = (this._fxPhase + 0.95) % 62.83;
+        const flick = 0.86 + 0.14 * Math.sin(this._fxPhase * 6.7) + 0.08 * Math.cos(this._fxPhase * 11.3);
+        const kick = 1.0 + bf * 0.45;
+        this.exhaustGroup.visible = true;
+        this.flameOuterMat.color.setRGB(0.15, 0.68, 1.55); this.flameCoreMat.color.setRGB(0.55, 1.25, 1.85);
+        this.flameOuterMat.opacity = 0.72; this.flameCoreMat.opacity = 0.85;
+        this.flameOuter.scale.set(1.05 * flick, 1.05 * flick, 1.35 * kick * flick);
+        this.flameCore.scale.set(0.95 * flick, 0.95 * flick, 1.25 * kick * flick);
+      } else if (bf > 0.05) {
         this._fxPhase = (this._fxPhase + 0.8) % 62.83;
         const s = (0.55 + bf * 0.65) * (0.78 + 0.22 * Math.sin(this._fxPhase * 5.3));
         this.exhaustGroup.visible = true;
         this.flameOuterMat.color.setRGB(1.45, 0.58, 0.12); this.flameCoreMat.color.setRGB(1.6, 1.15, 0.45);
-        this.flameOuterMat.opacity = Math.min(0.72, bf * 0.78);
+        this.flameOuterMat.opacity = Math.min(0.72, bf * 0.78); this.flameCoreMat.opacity = Math.min(0.8, bf * 0.85);
         this.flameOuter.scale.set(0.75 + bf * 0.35, 0.75 + bf * 0.35, s * 1.1);
         this.flameCore.scale.set(0.7 + bf * 0.3, 0.7 + bf * 0.3, s);
       } else this.exhaustGroup.visible = false;
