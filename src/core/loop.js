@@ -9,17 +9,21 @@ export class GameLoop {
     this.rafId = this.lastTime = this.accumulator = this.elapsed = this.frameCount = 0;
     this.fps = 60;
     this.frameMs = 16.6;
-    this.maxFps = 60;
-    this._minFrameMs = 1000 / 60;
+    this.maxFps = 120;
+    this._minFrameMs = 1000 / 120;
+    this._frameEps = Math.min(1.5, this._minFrameMs * 0.25);
     this._lastRenderTime = 0;
+    this._nextFrameTime = 0;
     this._fpsTimer = this._fpsFrames = 0;
     this._tick = this._tick.bind(this);
   }
 
   setMaxFps(fps) {
     const n = Number(fps);
-    this.maxFps = Number.isFinite(n) && n >= 24 ? Math.min(240, n) : 60;
+    this.maxFps = Number.isFinite(n) && n >= 24 ? Math.min(240, n) : 120;
     this._minFrameMs = 1000 / this.maxFps;
+    this._frameEps = Math.min(1.5, this._minFrameMs * 0.25);
+    this._nextFrameTime = 0;
   }
 
   start() {
@@ -28,6 +32,7 @@ export class GameLoop {
     const now = performance.now();
     this.lastTime = now;
     this._lastRenderTime = 0;
+    this._nextFrameTime = 0;
     this.accumulator = 0;
     this.rafId = requestAnimationFrame(this._tick);
   }
@@ -41,7 +46,12 @@ export class GameLoop {
   _tick(now) {
     if (!this.running) return;
     this.rafId = requestAnimationFrame(this._tick);
-    if (this._lastRenderTime > 0 && now - this._lastRenderTime < this._minFrameMs - 1.5) return;
+    if (this._nextFrameTime > 0 && now < this._nextFrameTime - this._frameEps) return;
+    if (this._nextFrameTime === 0 || now - this._nextFrameTime > this._minFrameMs * 1.5) {
+      this._nextFrameTime = now + this._minFrameMs;
+    } else {
+      this._nextFrameTime = Math.max(now + this._minFrameMs * 0.5, this._nextFrameTime + this._minFrameMs);
+    }
     const rawDt = (now - this.lastTime) * 0.001;
     this.lastTime = now;
     this._lastRenderTime = now;

@@ -23,6 +23,14 @@ function slipToColor(slip) {
   return `hsl(${h.toFixed(0)},${sat.toFixed(0)}%,${(s < 0.5 ? 52 + 4 * t : 56 + 2 * t).toFixed(0)}%)`;
 }
 
+const SLIP_COLORS = Array.from({ length: 101 }, (_, i) => slipToColor(i / 100));
+const SECTOR_CLASSES = ['hud-sector-bar', 'hud-sector-bar is-active', 'hud-sector-bar is-fast', 'hud-sector-bar is-slow'];
+const LED_LIT_CLASSES = Array.from({ length: LED_N }, (_, i) => (i < 4 ? 'hud-shift-led lit-green' : i < 8 ? 'hud-shift-led lit-amber' : 'hud-shift-led lit-red'));
+const G_TRAIL_MAX = 6;
+const G_TRAIL_PAL = Array.from({ length: G_TRAIL_MAX + 1 }, (_, len) =>
+  Array.from({ length: Math.max(0, len - 1) }, (_, i) => `rgba(242,76,39,${(((i + 1) / len) * 0.28).toFixed(2)})`)
+);
+
 function setupCanvasDPR(cv, w, h, inline = true) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   cv.width = Math.round(w * dpr);
@@ -37,6 +45,7 @@ export class GameHUD {
   constructor(container, trackData = null, isTouchDevice = false) {
     this.container = container;
     this.isTouchDevice = !!isTouchDevice;
+    this._disposed = false;
     this._trackMapPoints = [];
     this._startLine = null;
     this._mapScale = 1;
@@ -55,7 +64,21 @@ export class GameHUD {
     this._showFps = false;
     this._fpsUpdateAt = 0;
     this._lastFpsText = '';
-    this._gTrail = [];
+    this._gTrailX = new Float32Array(G_TRAIL_MAX);
+    this._gTrailY = new Float32Array(G_TRAIL_MAX);
+    this._gTrailHead = 0;
+    this._gTrailLen = 0;
+    this._tachBgCanvas = null;
+    this._mapBgCanvas = null;
+    this._gfBgCanvas = null;
+    this._lastTachRpm = -1;
+    this._lastTachBand = -1;
+    this._lastLedMask = -1;
+    this._mapAccum = Infinity;
+    this._gfAccum = Infinity;
+    this._cSecState = [-1, -1, -1];
+    this._cTireBucket = [-1, -1, -1, -1];
+    this._cLedCls = new Array(LED_N).fill('');
     this._c = {};
 
     this.root = document.createElement('div');
@@ -691,13 +714,20 @@ export class GameHUD {
     }
   }
 
+  _setT(k, node, v) { if (this._c[k] !== v) { this._c[k] = v; node.textContent = v; } }
+  _setH(k, node, v) { if (this._c[k] !== v) { this._c[k] = v; node.innerHTML = v; } }
+  _setC(k, node, cls, on) { if (this._c[k] !== on) { this._c[k] = on; node.classList.toggle(cls, on); } }
+
   updateReplay({ currentTime = 0, totalTime = 0, playing = true } = {}) {
     const fmt = (sec) => {
       const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
       return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
     };
-    const pct = totalTime > 0 ? clamp((currentTime / totalTime) * 100, 0, 100) : 0;
-    if (this.el.replayFill) this.el.replayFill.style.width = `${pct.toFixed(1)}%`;
+    const pct10 = totalTime > 0 ? Math.round(clamp((currentTime / totalTime) * 100, 0, 100) * 10) : 0;
+    if (this._c.rPct10 !== pct10 && this.el.replayFill) {
+      this._c.rPct10 = pct10;
+      this.el.replayFill.style.width = `${(pct10 * 0.1).toFixed(1)}%`;
+    }
     const timeTxt = `${fmt(currentTime)} / ${fmt(totalTime)}`;
     if (this._c.rTime !== timeTxt && this.el.replayTime) {
       this._c.rTime = timeTxt;
@@ -717,12 +747,75 @@ export class GameHUD {
     this.gforceCtx = setupCanvasDPR(this.gforceCanvas, this.gforceSize, this.gforceSize);
     this.tachW = 224; this.tachH = 132;
     this.tachCtx = setupCanvasDPR(this.tachCanvas, this.tachW, this.tachH, false);
+
+    this._tachBgCanvas = document.createElement('canvas');
+    this._mapBgCanvas = document.createElement('canvas');
+    this._gfBgCanvas = document.createElement('canvas');
+    this._bakeTachBg();
+    this._bakeGForceBg();
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (this._disposed) return;
+        this._bakeTachBg();
+        this._lastTachRpm = -1;
+      }).catch(() => {});
+    }
+  }
+
+  _bakeTachBg() {
+    if (!this._tachBgCanvas) return;
+    const w = this.tachW, h = this.tachH, cx = w * 0.5, cy = h * 0.82, r = Math.min(w * 0.44, h * 0.72);
+    const a0 = Math.PI * 0.94, a1 = Math.PI * 2.06, sweep = a1 - a0, redA = a0 + (REDLINE_RPM / MAX_RPM) * sweep;
+    const ctx = setupCanvasDPR(this._tachBgCanvas, w, h, false);
+    ctx.clearRect(0, 0, w, h);
+    ctx.lineWidth = 8;
+    ctx.beginPath(); ctx.arc(cx, cy, r, a0, a1); ctx.strokeStyle = 'rgba(255,255,255,0.1)'; ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx, cy, r, redA, a1); ctx.strokeStyle = 'rgba(242,76,39,0.34)'; ctx.stroke();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '600 10px "Chakra Petch",sans-serif';
+    for (let i = 0; i <= 18; i++) {
+      const val = i * 500, maj = i % 2 === 0, a = a0 + (val / MAX_RPM) * sweep, co = Math.cos(a), si = Math.sin(a);
+      ctx.beginPath(); ctx.moveTo(cx + co * (r - 6), cy + si * (r - 6)); ctx.lineTo(cx + co * (maj ? r - 14 : r - 10), cy + si * (maj ? r - 14 : r - 10));
+      ctx.strokeStyle = val >= REDLINE_RPM ? '#f24c27' : maj ? 'rgba(244,241,234,0.78)' : 'rgba(244,241,234,0.28)';
+      ctx.lineWidth = maj ? 1.8 : 1; ctx.stroke();
+      if (maj) { ctx.fillStyle = val >= REDLINE_RPM ? '#f24c27' : 'rgba(244,241,234,0.78)'; ctx.fillText(String(i / 2), cx + co * (r - 25), cy + si * (r - 25)); }
+    }
+  }
+
+  _bakeGForceBg() {
+    if (!this._gfBgCanvas) return;
+    const s = this.gforceSize, half = s * 0.5, maxR = half - 5;
+    const ctx = setupCanvasDPR(this._gfBgCanvas, s, s, false);
+    ctx.clearRect(0, 0, s, s);
+    ctx.beginPath(); ctx.arc(half, half, maxR, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.03)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; ctx.stroke();
+  }
+
+  _bakeMinimapBg() {
+    if (!this._mapBgCanvas) return;
+    const ctx = setupCanvasDPR(this._mapBgCanvas, this.minimapW, this.minimapH, false);
+    ctx.clearRect(0, 0, this.minimapW, this.minimapH);
+    const pts = this._trackMapPoints;
+    if (pts.length < 3) return;
+    ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    ctx.closePath(); ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 7.5; ctx.stroke();
+    ctx.strokeStyle = 'rgba(244,241,234,0.34)'; ctx.lineWidth = 4; ctx.stroke();
+    if (this._startLine) {
+      ctx.beginPath(); ctx.moveTo(this._startLine[0], this._startLine[1]); ctx.lineTo(this._startLine[2], this._startLine[3]);
+      ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.4; ctx.stroke();
+    }
   }
 
   setTrack(td) {
     this._trackMapPoints = [];
     this._startLine = null;
-    if (!td?.samples?.length || !td.bounds) return;
+    if (!td?.samples?.length || !td.bounds) {
+      this._bakeMinimapBg();
+      this._mapAccum = Infinity;
+      return;
+    }
     const pad = 14, b = td.bounds;
     const sc = Math.min((this.minimapW - pad * 2) / Math.max(1, b.maxX - b.minX), (this.minimapH - pad * 2) / Math.max(1, b.maxZ - b.minZ));
     const ox = this.minimapW * 0.5 - b.center.x * sc, oz = this.minimapH * 0.5 - b.center.z * sc;
@@ -734,6 +827,8 @@ export class GameHUD {
       const hw = Math.max(4, (td.halfWidth || 6) * 0.9);
       this._startLine = [(s0.pos.x - s0.right.x * hw) * sc + ox, (s0.pos.z - s0.right.z * hw) * sc + oz, (s0.pos.x + s0.right.x * hw) * sc + ox, (s0.pos.z + s0.right.z * hw) * sc + oz];
     }
+    this._bakeMinimapBg();
+    this._mapAccum = Infinity;
   }
 
   showCameraToast(label) {
@@ -747,86 +842,144 @@ export class GameHUD {
   update(state) {
     if (!state?.racer?.car) return;
     const { racer, racers = [], raceManager: rm, units = 'kmh', cameraLabel, isReplay = false, upcomingCorner = null } = state;
+    const dt = Number.isFinite(state.dt) ? clamp(state.dt, 0.001, 0.1) : 1 / 60;
     const tel = racer.car.telemetry, c = this._c, el = this.el;
     if (cameraLabel && cameraLabel !== this._lastCameraLabel) { if (this._lastCameraLabel) this.showCameraToast(cameraLabel); this._lastCameraLabel = cameraLabel; }
 
-    const setT = (k, node, v) => { if (c[k] !== v) { c[k] = v; node.textContent = v; } };
-    const setH = (k, node, v) => { if (c[k] !== v) { c[k] = v; node.innerHTML = v; } };
-    const setC = (k, node, cls, on) => { if (c[k] !== on) { c[k] = on; node.classList.toggle(cls, on); } };
-
-    setC('replay', el.replay, 'visible', !!isReplay);
-    const activeN = rm?.mode === 'elimination' ? racers.filter((r) => !r.eliminated).length : racers.length;
-    setH('pos', el.pos, `P${racer.place || 1}<span class="hud-val-denom">/${activeN || 1}</span>`);
+    this._setC('replay', el.replay, 'visible', !!isReplay);
+    let activeN = racers.length;
+    if (rm?.mode === 'elimination') {
+      activeN = 0;
+      for (let i = 0; i < racers.length; i++) if (!racers[i].eliminated) activeN++;
+    }
+    const placeVal = racer.place || 1, denomN = activeN || 1;
+    const posKey = (placeVal << 8) | denomN;
+    if (c.posKey !== posKey) {
+      c.posKey = posKey;
+      el.pos.innerHTML = `P${placeVal}<span class="hud-val-denom">/${denomN}</span>`;
+    }
     const totalLaps = rm ? rm.totalLaps : 3, isFree = rm?.mode === 'free' || rm?.mode === 'elimination' || totalLaps >= 900;
-    setH('lap', el.lap, `${Math.min(racer.lap || 1, isFree ? 999 : totalLaps)}<span class="hud-val-denom">/${isFree ? '∞' : totalLaps}</span>`);
-    setT('score', el.score, String(Math.round(rm?.score || 0)));
+    const dispLap = Math.min(racer.lap || 1, isFree ? 999 : totalLaps);
+    const lapKey = (dispLap << 12) | (isFree ? 2048 : (totalLaps & 2047));
+    if (c.lapKey !== lapKey) {
+      c.lapKey = lapKey;
+      el.lap.innerHTML = `${dispLap}<span class="hud-val-denom">/${isFree ? '∞' : totalLaps}</span>`;
+    }
+    const scoreInt = Math.round(rm?.score || 0);
+    if (c.scoreInt !== scoreInt) { c.scoreInt = scoreInt; el.score.textContent = String(scoreInt); }
 
-    setT('mode', el.mode, isReplay ? '回放' : MODE_LABELS[rm?.mode] || '大奖赛');
-    setT('lapTime', el.lapTime, racer.currentLapTime > 0 ? formatTime(racer.currentLapTime) : '00:00.000');
+    this._setT('mode', el.mode, isReplay ? '回放' : MODE_LABELS[rm?.mode] || '大奖赛');
+    const lapMs = racer.currentLapTime > 0 ? Math.floor(racer.currentLapTime * 1000) : 0;
+    if (c.lapMs !== lapMs) {
+      c.lapMs = lapMs;
+      el.lapTime.textContent = lapMs > 0 ? formatTime(racer.currentLapTime) : '00:00.000';
+    }
     const bestVal = Number.isFinite(racer.bestLap) && racer.bestLap > 0 ? racer.bestLap : rm?.savedBestLap || null;
-    setT('bestLap', el.bestLap, bestVal ? formatTime(bestVal) : '--:--.---');
+    if (c.bestVal !== bestVal) {
+      c.bestVal = bestVal;
+      el.bestLap.textContent = bestVal ? formatTime(bestVal) : '--:--.---';
+    }
 
     const delta = racer.deltaBest || 0;
-    const dStr = Math.abs(delta) > 0.005 ? `${delta > 0 ? '+' : '-'}${Math.abs(delta).toFixed(3)}` : '';
-    const dCls = dStr ? (delta <= 0 ? 'hud-delta is-faster' : 'hud-delta is-slower') : 'hud-delta';
-    if (c.delta !== dStr || c.deltaCls !== dCls) { c.delta = dStr; c.deltaCls = dCls; el.delta.textContent = dStr; el.delta.className = dCls; }
+    const deltaMs = Math.abs(delta) > 0.005 ? Math.round(delta * 1000) : 0;
+    if (c.deltaMs !== deltaMs) {
+      c.deltaMs = deltaMs;
+      const dStr = deltaMs !== 0 ? `${delta > 0 ? '+' : '-'}${Math.abs(delta).toFixed(3)}` : '';
+      const dCls = deltaMs !== 0 ? (delta <= 0 ? 'hud-delta is-faster' : 'hud-delta is-slower') : 'hud-delta';
+      el.delta.textContent = dStr;
+      if (c.deltaCls !== dCls) { c.deltaCls = dCls; el.delta.className = dCls; }
+    }
 
     const refSec = bestVal ? bestVal / 3 : null;
+    const curSector = racer.sector || 0;
+    const isRacingPhase = !rm || rm.phase === 'racing';
     for (let i = 0; i < 3; i++) {
       const st = racer.sectorTimes?.[i];
-      this.elSectors[i].className = 'hud-sector-bar' + (i === (racer.sector || 0) && (!rm || rm.phase === 'racing') ? ' is-active' : st != null && Number.isFinite(st) ? (refSec === null || st <= refSec ? ' is-fast' : ' is-slow') : '');
+      const secState = (i === curSector && isRacingPhase)
+        ? 1
+        : (st != null && Number.isFinite(st) ? (refSec === null || st <= refSec ? 2 : 3) : 0);
+      if (this._cSecState[i] !== secState) {
+        this._cSecState[i] = secState;
+        this.elSectors[i].className = SECTOR_CLASSES[secState];
+      }
     }
 
     const wheels = tel.wheels || [];
     for (let i = 0; i < 4; i++) {
-      const w = wheels[i], col = slipToColor((w ? Math.max(Math.abs(w.slip || 0), Math.abs(w.kappa || 0) * 1.4, Math.abs(w.alpha || 0) * 1.8) : 0) * 0.9);
-      this.elTires[i].style.backgroundColor = this.elMicroTires[i].style.backgroundColor = col;
+      const w = wheels[i];
+      const rawSlip = (w ? Math.max(Math.abs(w.slip || 0), Math.abs(w.kappa || 0) * 1.4, Math.abs(w.alpha || 0) * 1.8) : 0) * 0.9;
+      const bucket = Math.round(clamp(rawSlip, 0, 1) * 100);
+      if (this._cTireBucket[i] !== bucket) {
+        this._cTireBucket[i] = bucket;
+        const col = SLIP_COLORS[bucket];
+        this.elTires[i].style.backgroundColor = this.elMicroTires[i].style.backgroundColor = col;
+      }
     }
-    const tPct = `${Math.round(clamp(tel.throttle || 0, 0, 1) * 100)}%`, bPct = `${Math.round(clamp(tel.brake || 0, 0, 1) * 100)}%`;
-    el.barT.style.height = tPct;
-    el.barB.style.height = bPct;
-    for (const [k, a, m] of this.elFlags) { const on = !!tel[`${k}Active`]; if (c[k] !== on) { c[k] = on; a.classList.toggle('active', on); m.classList.toggle('active', on); } }
+    const tInt = Math.round(clamp(tel.throttle || 0, 0, 1) * 100);
+    const bInt = Math.round(clamp(tel.brake || 0, 0, 1) * 100);
+    if (c.tInt !== tInt) { c.tInt = tInt; el.barT.style.height = `${tInt}%`; }
+    if (c.bInt !== bInt) { c.bInt = bInt; el.barB.style.height = `${bInt}%`; }
+    for (let i = 0; i < this.elFlags.length; i++) {
+      const [k, a, m] = this.elFlags[i];
+      const on = !!tel[`${k}Active`];
+      if (c[k] !== on) { c[k] = on; a.classList.toggle('active', on); m.classList.toggle('active', on); }
+    }
 
     const isMph = units === 'mph', rpm = clamp(tel.rpm || 0, 0, MAX_RPM);
-    setT('speed', el.speed, String(Math.round(Math.abs(tel.speedAbs || 0) * (isMph ? 2.23694 : 3.6))));
-    setT('unit', el.unit, isMph ? 'mph' : 'km/h');
-    setT('gear', el.gear, tel.gear === -1 ? 'R' : tel.gear === 0 ? 'N' : String(tel.gear));
-    setC('redline', el.gear, 'is-redline', rpm >= REDLINE_RPM || !!tel.revLimiter);
-    setT('rpm', el.rpm, `${Math.round(rpm / 50) * 50} RPM`);
+    const spdInt = Math.round(Math.abs(tel.speedAbs || 0) * (isMph ? 2.23694 : 3.6));
+    if (c.spdInt !== spdInt) { c.spdInt = spdInt; el.speed.textContent = String(spdInt); }
+    this._setT('unit', el.unit, isMph ? 'mph' : 'km/h');
+    const gearVal = tel.gear;
+    if (c.gearVal !== gearVal) { c.gearVal = gearVal; el.gear.textContent = gearVal === -1 ? 'R' : gearVal === 0 ? 'N' : String(gearVal); }
+    this._setC('redline', el.gear, 'is-redline', rpm >= REDLINE_RPM || !!tel.revLimiter);
+    const rpm50 = Math.round(rpm / 50) * 50;
+    if (c.rpm50 !== rpm50) { c.rpm50 = rpm50; el.rpm.textContent = `${rpm50} RPM`; }
 
     const ers = clamp(tel.ers ?? 1, 0, 1), ersPct = Math.round(ers * 100), boosting = !!tel.boosting, ready = ers >= 0.12;
-    el.ersFill.style.width = `${ersPct}%`;
-    setT('ersPct', el.ersPct, `${ersPct}%`);
-    setC('ersR', el.ersRow, 'is-ready', ready);
-    setC('ersB', el.ersRow, 'is-boosting', boosting);
-    if (el.tBoostRing) el.tBoostRing.style.strokeDashoffset = (131.95 * (1 - ers)).toFixed(2);
-    el.tBoost.classList.toggle('is-ready', ready);
-    el.tBoost.classList.toggle('is-boosting', boosting);
+    if (c.ersPctNum !== ersPct) {
+      c.ersPctNum = ersPct;
+      const pctStr = `${ersPct}%`;
+      el.ersFill.style.width = pctStr;
+      el.ersPct.textContent = pctStr;
+    }
+    this._setC('ersR', el.ersRow, 'is-ready', ready);
+    this._setC('ersB', el.ersRow, 'is-boosting', boosting);
+    const ringOff = Math.round(131.95 * (1 - ers) * 2) * 0.5;
+    if (el.tBoostRing && c.ringOff !== ringOff) {
+      c.ringOff = ringOff;
+      el.tBoostRing.style.strokeDashoffset = ringOff.toFixed(1);
+    }
+    this._setC('tBoostR', el.tBoost, 'is-ready', ready);
+    this._setC('tBoostB', el.tBoost, 'is-boosting', boosting);
 
     this._updateShiftLeds(rpm, !!tel.revLimiter);
     this._drawTachometer(rpm);
-    this._drawGForce(tel.gLat || 0, tel.gLong || 0);
-    this._drawMinimap(racers, racer);
+    this._drawGForce(tel.gLat || 0, tel.gLong || 0, dt);
+    this._drawMinimap(racers, racer, dt);
 
     if (rm) {
       const lightsVis = rm.phase === 'countdown';
-      setC('lVis', el.lights, 'visible', lightsVis);
+      this._setC('lVis', el.lights, 'visible', lightsVis);
       if (lightsVis) {
         if (c.lit !== rm.litLights) { c.lit = rm.litLights; this.elPods.forEach((p, i) => p.classList.toggle('on', i < rm.litLights)); }
       } else if (c.lit) {
         c.lit = 0; this.elPods.forEach((p) => p.classList.remove('on'));
       }
-      setC('goVis', el.go, 'visible', rm.goFlashTimer > 0);
-      setC('fStart', el.bFalse, 'visible', !!rm.falseStart && (lightsVis || rm.goFlashTimer > 0));
-      setC('bBest', el.bBest, 'visible', rm.bestLapBannerTimer > 0);
-      setC('wWay', el.bWrong, 'visible', !!rm.showWrongWay);
+      this._setC('goVis', el.go, 'visible', rm.goFlashTimer > 0);
+      this._setC('fStart', el.bFalse, 'visible', !!rm.falseStart && (lightsVis || rm.goFlashTimer > 0));
+      this._setC('bBest', el.bBest, 'visible', rm.bestLapBannerTimer > 0);
+      this._setC('wWay', el.bWrong, 'visible', !!rm.showWrongWay);
 
       const showElim = rm.mode === 'elimination' && rm.phase === 'racing' && Number.isFinite(rm.elimTimer);
-      setC('elVis', el.elim, 'visible', showElim);
-      if (showElim) { setT('elTxt', el.elim, `淘汰倒计时 ${Math.max(0, rm.elimTimer).toFixed(1)}s`); setC('elUrg', el.elim, 'is-urgent', rm.elimTimer <= 5); }
+      this._setC('elVis', el.elim, 'visible', showElim);
+      if (showElim) {
+        const elim10 = Math.round(Math.max(0, rm.elimTimer) * 10);
+        if (c.elim10 !== elim10) { c.elim10 = elim10; el.elim.textContent = `淘汰倒计时 ${(elim10 * 0.1).toFixed(1)}s`; }
+        this._setC('elUrg', el.elim, 'is-urgent', rm.elimTimer <= 5);
+      }
 
       const co = rm.callout?.timer > 0 ? rm.callout : null;
-      setC('coVis', el.callout, 'visible', !!co);
+      this._setC('coVis', el.callout, 'visible', !!co);
       if (co) {
         const key = `${co.text}|${co.accent || ''}`;
         if (c.coKey !== key) { c.coKey = key; el.callout.textContent = co.text; el.callout.className = `hud-callout-pill visible accent-${co.accent || 'amber'}`; }
@@ -834,80 +987,119 @@ export class GameHUD {
     }
 
     const showCorner = !!upcomingCorner && (!rm || rm.phase === 'racing') && !isReplay;
-    setC('cVis', el.corner, 'visible', showCorner);
+    this._setC('cVis', el.corner, 'visible', showCorner);
     if (showCorner) {
-      const txt = `${upcomingCorner.dir < 0 ? '◀' : '▶'} ${upcomingCorner.label} · ${upcomingCorner.gear}挡 · ${Math.round(upcomingCorner.dist)}m`;
+      const distInt = Math.round(upcomingCorner.dist);
       const sev = upcomingCorner.severity || 2;
-      if (c.cTxt !== txt || c.cSev !== sev) { c.cTxt = txt; c.cSev = sev; el.corner.textContent = txt; el.corner.className = `hud-corner-alert visible sev-${sev}`; }
+      if (c.cDir !== upcomingCorner.dir || c.cLbl !== upcomingCorner.label || c.cGear !== upcomingCorner.gear || c.cDist !== distInt || c.cSev !== sev) {
+        c.cDir = upcomingCorner.dir; c.cLbl = upcomingCorner.label; c.cGear = upcomingCorner.gear; c.cDist = distInt;
+        el.corner.textContent = `${upcomingCorner.dir < 0 ? '◀' : '▶'} ${upcomingCorner.label} · ${upcomingCorner.gear}挡 · ${distInt}m`;
+        if (c.cSev !== sev) { c.cSev = sev; el.corner.className = `hud-corner-alert visible sev-${sev}`; }
+      }
     }
   }
 
   _updateShiftLeds(rpm, revLimiter) {
     const lit = Math.round(clamp((rpm - 4200) / 4650, 0, 1) * LED_N);
     const flash = (revLimiter || rpm >= 8600) && Math.floor(performance.now() / 65) % 2 === 0;
-    for (let i = 0; i < LED_N; i++) this.elLeds[i].className = flash ? 'hud-shift-led lit-flash' : i < lit ? `hud-shift-led ${i < 4 ? 'lit-green' : i < 8 ? 'lit-amber' : 'lit-red'}` : 'hud-shift-led';
+    const mask = (lit << 1) | (flash ? 1 : 0);
+    if (mask === this._lastLedMask) return;
+    this._lastLedMask = mask;
+    for (let i = 0; i < LED_N; i++) {
+      const cls = flash ? 'hud-shift-led lit-flash' : (i < lit ? LED_LIT_CLASSES[i] : 'hud-shift-led');
+      if (this._cLedCls[i] !== cls) {
+        this._cLedCls[i] = cls;
+        this.elLeds[i].className = cls;
+      }
+    }
   }
 
   _drawTachometer(rpm) {
+    const band = (rpm > 100 ? 1 : 0) | (rpm >= 6800 ? 2 : 0) | (rpm >= REDLINE_RPM ? 4 : 0);
+    if (this._lastTachRpm >= 0 && Math.abs(rpm - this._lastTachRpm) < 12 && band === this._lastTachBand) return;
+    this._lastTachRpm = rpm;
+    this._lastTachBand = band;
+
     const ctx = this.tachCtx, w = this.tachW, h = this.tachH, cx = w * 0.5, cy = h * 0.82, r = Math.min(w * 0.44, h * 0.72);
     const a0 = Math.PI * 0.94, a1 = Math.PI * 2.06, sweep = a1 - a0, redA = a0 + (REDLINE_RPM / MAX_RPM) * sweep, rpmA = a0 + clamp(rpm / MAX_RPM, 0, 1) * sweep;
     ctx.clearRect(0, 0, w, h);
-    const arc = (s, e, col) => { ctx.beginPath(); ctx.arc(cx, cy, r, s, e); ctx.strokeStyle = col; ctx.lineWidth = 8; ctx.stroke(); };
-    arc(a0, a1, 'rgba(255,255,255,0.1)');
-    arc(redA, a1, 'rgba(242,76,39,0.34)');
+    if (this._tachBgCanvas) ctx.drawImage(this._tachBgCanvas, 0, 0, w, h);
     if (rpm > 100) {
-      if (Math.min(rpmA, redA) > a0) arc(a0, Math.min(rpmA, redA), rpm >= 6800 ? '#f59e0b' : '#f4f1ea');
-      if (rpmA > redA) arc(redA, rpmA, '#f24c27');
+      ctx.lineWidth = 8;
+      if (Math.min(rpmA, redA) > a0) {
+        ctx.beginPath(); ctx.arc(cx, cy, r, a0, Math.min(rpmA, redA));
+        ctx.strokeStyle = rpm >= 6800 ? '#f59e0b' : '#f4f1ea'; ctx.stroke();
+      }
+      if (rpmA > redA) {
+        ctx.beginPath(); ctx.arc(cx, cy, r, redA, rpmA);
+        ctx.strokeStyle = '#f24c27'; ctx.stroke();
+      }
     }
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '600 10px "Chakra Petch",sans-serif';
-    for (let i = 0; i <= 18; i++) {
-      const val = i * 500, maj = i % 2 === 0, a = a0 + (val / MAX_RPM) * sweep, co = Math.cos(a), si = Math.sin(a);
-      ctx.beginPath(); ctx.moveTo(cx + co * (r - 6), cy + si * (r - 6)); ctx.lineTo(cx + co * (maj ? r - 14 : r - 10), cy + si * (maj ? r - 14 : r - 10));
-      ctx.strokeStyle = val >= REDLINE_RPM ? '#f24c27' : maj ? 'rgba(244,241,234,0.78)' : 'rgba(244,241,234,0.28)';
-      ctx.lineWidth = maj ? 1.8 : 1; ctx.stroke();
-      if (maj) { ctx.fillStyle = val >= REDLINE_RPM ? '#f24c27' : 'rgba(244,241,234,0.78)'; ctx.fillText(String(i / 2), cx + co * (r - 25), cy + si * (r - 25)); }
-    }
-    ctx.beginPath(); ctx.moveTo(cx + Math.cos(rpmA) * (r - 12), cy + Math.sin(rpmA) * (r - 12)); ctx.lineTo(cx + Math.cos(rpmA) * (r + 5), cy + Math.sin(rpmA) * (r + 5));
+    const co = Math.cos(rpmA), si = Math.sin(rpmA);
+    ctx.beginPath(); ctx.moveTo(cx + co * (r - 12), cy + si * (r - 12)); ctx.lineTo(cx + co * (r + 5), cy + si * (r + 5));
     ctx.strokeStyle = rpm >= REDLINE_RPM ? '#f24c27' : '#f4f1ea'; ctx.lineWidth = 2.2; ctx.stroke();
   }
 
-  _drawGForce(gLat, gLong) {
+  _drawGForce(gLat, gLong, dt = 1 / 60) {
+    const isFirst = !Number.isFinite(this._gfAccum);
+    if (!isFirst) this._gfAccum += dt;
+    if (!isFirst && this._gfAccum < 1 / 62) return;
+    const stepDt = isFirst ? dt : this._gfAccum;
+    this._gfAccum = 0;
+
     const ctx = this.gforceCtx, s = this.gforceSize, half = s * 0.5, maxR = half - 5;
-    this._gSmoothLat += (gLat - this._gSmoothLat) * 0.28;
-    this._gSmoothLong += (gLong - this._gSmoothLong) * 0.28;
+    const smoothK = 1 - Math.exp(-18 * stepDt);
+    this._gSmoothLat += (gLat - this._gSmoothLat) * smoothK;
+    this._gSmoothLong += (gLong - this._gSmoothLong) * smoothK;
     ctx.clearRect(0, 0, s, s);
-    ctx.beginPath(); ctx.arc(half, half, maxR, 0, Math.PI * 2); ctx.fillStyle = 'rgba(255,255,255,0.03)'; ctx.fill(); ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1; ctx.stroke();
+    if (this._gfBgCanvas) ctx.drawImage(this._gfBgCanvas, 0, 0, s, s);
     let gx = (this._gSmoothLat / 2.2) * maxR, gy = (this._gSmoothLong / 2.2) * maxR, mag = Math.hypot(gx, gy);
     if (mag > maxR - 3) { gx *= (maxR - 3) / mag; gy *= (maxR - 3) / mag; }
     const px = half + gx, py = half + gy;
-    this._gTrail.push([px, py]); if (this._gTrail.length > 6) this._gTrail.shift();
-    for (let i = 0; i < this._gTrail.length - 1; i++) {
-      ctx.beginPath(); ctx.arc(this._gTrail[i][0], this._gTrail[i][1], 2.2, 0, Math.PI * 2);
-      ctx.fillStyle = `rgba(242,76,39,${(((i + 1) / this._gTrail.length) * 0.28).toFixed(2)})`; ctx.fill();
+
+    if (this._gTrailLen < G_TRAIL_MAX) {
+      const idx = (this._gTrailHead + this._gTrailLen) % G_TRAIL_MAX;
+      this._gTrailX[idx] = px; this._gTrailY[idx] = py;
+      this._gTrailLen++;
+    } else {
+      this._gTrailX[this._gTrailHead] = px; this._gTrailY[this._gTrailHead] = py;
+      this._gTrailHead = (this._gTrailHead + 1) % G_TRAIL_MAX;
+    }
+
+    const len = this._gTrailLen;
+    if (len > 1) {
+      const pal = G_TRAIL_PAL[len];
+      for (let i = 0; i < len - 1; i++) {
+        const idx = (this._gTrailHead + i) % G_TRAIL_MAX;
+        ctx.beginPath(); ctx.arc(this._gTrailX[idx], this._gTrailY[idx], 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = pal[i]; ctx.fill();
+      }
     }
     ctx.beginPath(); ctx.arc(px, py, 3.6, 0, Math.PI * 2); ctx.fillStyle = '#f24c27'; ctx.fill(); ctx.strokeStyle = '#f4f1ea'; ctx.lineWidth = 1; ctx.stroke();
   }
 
-  _drawMinimap(racers, player) {
-    const ctx = this.minimapCtx, pts = this._trackMapPoints;
+  _drawMinimap(racers, player, dt = 1 / 30) {
+    const isFirst = !Number.isFinite(this._mapAccum);
+    if (!isFirst) this._mapAccum += dt;
+    if (!isFirst && this._mapAccum < 1 / 31) return;
+    this._mapAccum = 0;
+
+    const ctx = this.minimapCtx;
     ctx.clearRect(0, 0, this.minimapW, this.minimapH);
-    if (pts.length < 3) return;
-    ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
-    ctx.closePath(); ctx.lineJoin = 'round';
-    ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.lineWidth = 7.5; ctx.stroke();
-    ctx.strokeStyle = 'rgba(244,241,234,0.34)'; ctx.lineWidth = 4; ctx.stroke();
-    if (this._startLine) { ctx.beginPath(); ctx.moveTo(this._startLine[0], this._startLine[1]); ctx.lineTo(this._startLine[2], this._startLine[3]); ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 2.4; ctx.stroke(); }
-    for (const r of racers) {
+    if (this._trackMapPoints.length < 3) return;
+    if (this._mapBgCanvas) ctx.drawImage(this._mapBgCanvas, 0, 0, this.minimapW, this.minimapH);
+    const sc = this._mapScale, ox = this._mapOX, oz = this._mapOZ;
+    for (let i = 0; i < racers.length; i++) {
+      const r = racers[i];
       if (!r?.car || r === player || r.eliminated) continue;
-      ctx.beginPath(); ctx.arc(r.car.pos.x * this._mapScale + this._mapOX, r.car.pos.z * this._mapScale + this._mapOZ, 3, 0, Math.PI * 2);
+      ctx.beginPath(); ctx.arc(r.car.pos.x * sc + ox, r.car.pos.z * sc + oz, 3, 0, Math.PI * 2);
       ctx.fillStyle = r.color || 'rgba(244,241,234,0.78)'; ctx.fill();
     }
     if (player?.car) {
-      ctx.beginPath(); ctx.arc(player.car.pos.x * this._mapScale + this._mapOX, player.car.pos.z * this._mapScale + this._mapOZ, 4.6, 0, Math.PI * 2);
+      ctx.beginPath(); ctx.arc(player.car.pos.x * sc + ox, player.car.pos.z * sc + oz, 4.6, 0, Math.PI * 2);
       ctx.fillStyle = '#f24c27'; ctx.fill(); ctx.strokeStyle = '#f4f1ea'; ctx.lineWidth = 1.6; ctx.stroke();
     }
   }
 
-  dispose() { clearTimeout(this._toastTimer); for (const fn of this._touchCleanup) fn(); this._touchCleanup = []; this._onTouch = null; this.root?.remove(); }
+  dispose() { this._disposed = true; clearTimeout(this._toastTimer); for (const fn of this._touchCleanup) fn(); this._touchCleanup = []; this._onTouch = null; this.root?.remove(); }
 }

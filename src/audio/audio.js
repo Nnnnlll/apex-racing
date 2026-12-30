@@ -2,6 +2,14 @@ const TWO_PI = Math.PI * 2;
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const lerp = (a, b, t) => a + (b - a) * t;
 const safeNum = (v, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+const NOISE_SPEED_MIN = 2.2;
+const NOISE_SPEED_FULL = 5.5;
+const smoothstep = (edge0, edge1, x) => {
+  if (x <= edge0) return 0;
+  if (x >= edge1) return 1;
+  const t = (x - edge0) / (edge1 - edge0);
+  return t * t * (3 - 2 * t);
+};
 
 const CAR_AUDIO_PROFILES = {
   rosso_gt: {
@@ -69,6 +77,12 @@ export class AudioEngine {
     this._prevThrottle = 0; this._revPhase = 0; this._popCd = 0;
     this._carId = 'rosso_gt'; this._cameraMode = 'chase';
     this._wetFactor = 0; this._turboSpool = 0; this._bovCd = 0;
+    this._gainStates = new WeakMap();
+    this._drivingGains = [];
+    this._carAudioAccum = Infinity;
+    this._aiAudioAccum = Infinity;
+    this._wasAboveNoiseMin = false;
+    this._aiWasActive = false;
   }
 
   _ready() { return this._initialized && !this._disposed && this._ctx !== null; }
@@ -81,6 +95,58 @@ export class AudioEngine {
   }
   _profile() { return CAR_AUDIO_PROFILES[this._carId] || CAR_AUDIO_PROFILES.rosso_gt; }
 
+  _holdParam(param, now) {
+    try {
+      if (typeof param.cancelAndHoldAtTime === 'function') {
+        param.cancelAndHoldAtTime(now);
+        return;
+      }
+    } catch { /* fallback below */ }
+    const cur = safeNum(param.value, 0);
+    param.cancelScheduledValues?.(now);
+    param.setValueAtTime?.(cur, now);
+  }
+
+  _setNoiseGain(gainNode, target, now, tau, rampOut = 0.03) {
+    const param = gainNode?.gain;
+    if (!param) return;
+    const safeTarget = target > 0 ? target : 0;
+    let st = this._gainStates.get(gainNode);
+    if (!st) {
+      st = { active: false, zeroEnd: -Infinity, zeroLocked: false };
+      this._gainStates.set(gainNode, st);
+    }
+    if (safeTarget > 0) {
+      if (!st.active) this._holdParam(param, now);
+      param.setTargetAtTime(safeTarget, now, tau);
+      st.active = true;
+      st.zeroEnd = -Infinity;
+      st.zeroLocked = false;
+    } else if (st.active) {
+      // Smoothly ramp to exact 0.0 (zero click, zero setTargetAtTime asymptotic tail)
+      this._holdParam(param, now);
+      if (typeof param.linearRampToValueAtTime === 'function') {
+        param.linearRampToValueAtTime(0, now + rampOut);
+        if (typeof param.setValueAtTime === 'function') param.setValueAtTime(0, now + rampOut + 0.001);
+      } else if (typeof param.setValueAtTime === 'function') {
+        param.setValueAtTime(0, now);
+      } else {
+        param.setTargetAtTime(0, now, 0.01);
+      }
+      st.active = false;
+      st.zeroEnd = now + rampOut;
+      st.zeroLocked = false;
+    } else if (!st.zeroLocked && now >= st.zeroEnd) {
+      if (safeNum(param.value, 0) !== 0 || st.zeroEnd === -Infinity) {
+        param.cancelScheduledValues?.(now);
+        if (typeof param.setValueAtTime === 'function') param.setValueAtTime(0, now);
+        else param.value = 0;
+        st.zeroEnd = now;
+      }
+      st.zeroLocked = true;
+    }
+  }
+
   init() {
     if (this._initialized || this._disposed || !this._supported) return this._initialized;
     const AC = (typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext))
@@ -88,9 +154,12 @@ export class AudioEngine {
     if (!AC) { this._supported = false; return false; }
     try {
       const ctx = new AC(); this._ctx = ctx;
+      this._gainStates = new WeakMap();
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -10; comp.knee.value = 20; comp.ratio.value = 5; comp.attack.value = 0.006; comp.release.value = 0.14;
+      // Gentle peak-safety glue: keeps idle engine clean without pumping micro-level noise floors
+      comp.threshold.value = -6; comp.knee.value = 12; comp.ratio.value = 3; comp.attack.value = 0.008; comp.release.value = 0.18;
       comp.connect(ctx.destination);
+      this._compressor = comp;
       this._masterGain = this._gain(ctx, this._muted ? 0 : this._masterVolume);
       this._sfxGain = this._gain(ctx, this._sfxVolume);
       this._sfxGain.connect(this._masterGain).connect(comp);
@@ -144,11 +213,13 @@ export class AudioEngine {
       this._loopNoise(ctx, 0.41).connect(this._whineNoiseGain).connect(this._whineFilter);
       this._whineFilter.connect(this._whineGain).connect(this._cabinFilter);
 
-      // ERS / Nitro smooth turbine hum
+      // ERS / Nitro smooth turbine hum (noise branch strictly speed-gated & initialized to 0.0)
       this._ersOsc = this._osc(ctx, 'sine', 780);
-      this._ersFilter = this._filt(ctx, 'bandpass', 980, 1.6); this._ersGain = this._gain(ctx, 0);
+      this._ersFilter = this._filt(ctx, 'bandpass', 980, 1.6);
+      this._ersNoiseGain = this._gain(ctx, 0);
+      this._ersGain = this._gain(ctx, 0);
       this._ersOsc.connect(this._gain(ctx, 0.32)).connect(this._ersFilter);
-      this._loopNoise(ctx, 0.25).connect(this._gain(ctx, 0.48)).connect(this._ersFilter);
+      this._loopNoise(ctx, 0.25).connect(this._ersNoiseGain).connect(this._ersFilter);
       this._ersFilter.connect(this._ersGain).connect(this._cabinFilter);
 
       // Warm rubber tire scrub, grass/runoff gravel, wind rush
@@ -189,6 +260,16 @@ export class AudioEngine {
       this._aiOsc1.connect(this._gain(ctx, 0.45)).connect(this._aiFilter);
       this._aiOsc2.connect(this._gain(ctx, 0.35)).connect(this._aiFilter);
       this._aiFilter.connect(this._aiGain).connect(panner);
+
+      this._drivingGains = [
+        this._engGain, this._engNoiseGain, this._whineGain, this._whineNoiseGain,
+        this._ersGain, this._ersNoiseGain, this._squealGain, this._grassGain,
+        this._windGain, this._sprayGain, this._scrapeGain, this._curbGain, this._aiGain,
+      ];
+      this._carAudioAccum = Infinity;
+      this._aiAudioAccum = Infinity;
+      this._wasAboveNoiseMin = false;
+      this._aiWasActive = false;
 
       this._initialized = true;
       this.setCarProfile(this._carId);
@@ -250,38 +331,51 @@ export class AudioEngine {
   silenceDriving() {
     if (!this._ready()) return;
     const now = this._ctx.currentTime;
-    const gains = [
-      this._engGain, this._engNoiseGain, this._whineGain, this._ersGain,
-      this._squealGain, this._grassGain, this._windGain, this._sprayGain,
-      this._scrapeGain, this._curbGain, this._aiGain,
-    ];
-    for (const g of gains) g?.gain?.setTargetAtTime(0, now, 0.04);
-    this._rainGain?.gain?.setTargetAtTime(0, now, 0.08);
+    const gains = this._drivingGains;
+    for (let i = 0; i < gains.length; i++) this._setNoiseGain(gains[i], 0, now, 0.04, 0.04);
+    this._setNoiseGain(this._rainGain, 0, now, 0.06, 0.06);
     this._prevThrottle = 0;
     this._turboSpool = 0;
+    this._carAudioAccum = Infinity;
+    this._aiAudioAccum = Infinity;
+    this._wasAboveNoiseMin = false;
+    this._aiWasActive = false;
   }
 
   updateCar(tel, surface = 'asphalt', dt = 1 / 60, extra = {}) {
     if (!this._ready() || !tel) return;
     if (extra && extra.cameraMode && extra.cameraMode !== this._cameraMode) this.setCameraMode(extra.cameraMode);
+    const frameDt = clamp(safeNum(dt, 1 / 60), 0.001, 0.2);
+    const speed = Math.max(0, safeNum(tel.speedAbs ?? Math.abs(safeNum(tel.speed, 0)), 0));
+    const isFirst = !Number.isFinite(this._carAudioAccum);
+    const enteringIdle = speed <= NOISE_SPEED_MIN && this._wasAboveNoiseMin;
+    if (!isFirst) this._carAudioAccum += frameDt;
+    if (!isFirst && !enteringIdle && this._carAudioAccum < 1 / 62) return;
+    const safeDt = isFirst ? frameDt : clamp(this._carAudioAccum, 0.001, 0.2);
+    this._carAudioAccum = 0;
+    this._wasAboveNoiseMin = speed > NOISE_SPEED_MIN;
+
     const ctx = this._ctx, now = ctx.currentTime, nyq = ctx.sampleRate * 0.45;
-    const safeDt = clamp(safeNum(dt, 1 / 60), 0.001, 0.2);
     const prof = this._profile();
     const rpm = clamp(safeNum(tel.rpm, 0), 0, 20000), maxRpm = Math.max(1000, safeNum(tel.maxRpm, 9000));
     const throttle = clamp(safeNum(tel.throttle, 0), 0, 1);
-    const speed = Math.max(0, safeNum(tel.speedAbs ?? Math.abs(safeNum(tel.speed, 0)), 0));
     const maxSlip = Math.max(0, safeNum(tel.maxSlip, 0));
     const gear = safeNum(tel.gear, 1);
     const onGrass = Boolean(tel.onGrass) || surface === 'grass';
     const onCurb = Boolean(tel.onCurb) || surface === 'curb';
     const boosting = Boolean(tel.boosting), backfire = safeNum(tel.backfire, 0);
-    const wet = extra && extra.wetFactor !== undefined ? clamp(safeNum(extra.wetFactor, 0), 0, 1) : this._wetFactor;
+    const wet = extra && extra.wetFactor !== undefined
+      ? clamp(safeNum(extra.wetFactor, 0), 0, 1)
+      : (extra && extra.rain !== undefined ? clamp(safeNum(extra.rain, 0), 0, 1) : this._wetFactor);
     const wallScrape = extra && extra.wallScrape !== undefined ? clamp(safeNum(extra.wallScrape, 0), 0, 1) : 0;
+
+    // Strict low-speed mute gate: strictly 0.0 for speed <= 2.2 m/s (~8 km/h), smoothstep to 1.0 at 5.5 m/s
+    const speedGate = smoothstep(NOISE_SPEED_MIN, NOISE_SPEED_FULL, speed);
 
     // Warm band-limited harmonic engine synth
     if (rpm < 50) {
-      this._engGain.gain.setTargetAtTime(0, now, 0.08);
-      this._engNoiseGain.gain.setTargetAtTime(0, now, 0.08);
+      this._setNoiseGain(this._engGain, 0, now, 0.06);
+      this._setNoiseGain(this._engNoiseGain, 0, now, 0.04);
     } else {
       const f = clamp((Math.max(300, rpm) / 60) * prof.cylMult, 20, nyq * 0.45);
       const rpmNorm = clamp(rpm / maxRpm, 0, 1);
@@ -293,18 +387,20 @@ export class AudioEngine {
       this._engFilter.Q.setTargetAtTime(prof.baseQ + throttle * 0.22 + rpmNorm * 0.12, now, 0.045);
       this._engFilter2.frequency.setTargetAtTime(clamp(lpFreq * 1.15, 180, Math.min(prof.maxLp + 200, nyq)), now, 0.03);
       this._engFilter2.Q.setTargetAtTime(0.60, now, 0.045);
-      // Strictly speed-dependent airflow/intake texture: ZERO static rustling/hiss at idle or crawl
-      const speedAir = speed > 1.2 ? clamp((speed - 1.2) / 36, 0, 1) : 0;
-      const engNoiseLvl = speedAir * speedAir * (0.004 + throttle * 0.026) * (0.35 + 0.65 * rpmNorm);
+      // Strictly speed-gated airflow/intake texture: exact 0.0 for speed <= 2.2 m/s
+      const speedAir = speedGate > 0 ? clamp((speed - NOISE_SPEED_MIN) / 35, 0, 1) : 0;
+      const engNoiseLvl = speedGate > 0
+        ? speedGate * speedAir * speedAir * (0.004 + throttle * 0.026) * (0.35 + 0.65 * rpmNorm)
+        : 0;
       this._engNoiseFilter.frequency.setTargetAtTime(clamp(115 + speed * 5.2 + rpmNorm * 190 + throttle * 55, 110, 620), now, 0.045);
-      this._engNoiseGain.gain.setTargetAtTime(engNoiseLvl, now, 0.045);
+      this._setNoiseGain(this._engNoiseGain, engNoiseLvl, now, 0.045);
       const rpmTame = 1 - 0.12 * clamp((rpm - 6200) / 2800, 0, 1);
       let lvl = (0.38 + 0.62 * throttle) * (boosting ? prof.boostLevel : prof.engLevel) * rpmTame * (tel.shifting ? 0.52 : 1);
       if (tel.revLimiter) {
         this._revPhase += safeDt * 18 * TWO_PI;
         lvl *= (Math.sin(this._revPhase) > -0.15 ? 1.0 : 0.42) * (0.92 + Math.random() * 0.14);
       }
-      this._engGain.gain.setTargetAtTime(lvl, now, tel.revLimiter ? 0.012 : 0.035);
+      this._setNoiseGain(this._engGain, lvl, now, tel.revLimiter ? 0.012 : 0.035);
     }
 
     // Subtle mechanical straight-cut gearbox / turbo spool / reverse whine
@@ -324,24 +420,28 @@ export class AudioEngine {
       this._whineOsc.frequency.setTargetAtTime(rF, now, 0.035);
       this._whineFilter.frequency.setTargetAtTime(rF, now, 0.035);
       this._whineFilter.Q.setTargetAtTime(1.9, now, 0.045);
-      this._whineNoiseGain.gain.setTargetAtTime(0, now, 0.03);
-      this._whineGain.gain.setTargetAtTime(clamp(speed / 24, 0.016, 0.048), now, 0.04);
-    } else if (prof.whineType === 'gearbox' && speed > 2.5) {
+      this._setNoiseGain(this._whineNoiseGain, 0, now, 0.03);
+      this._setNoiseGain(this._whineGain, clamp(speed / 24, 0.016, 0.048), now, 0.04);
+    } else if (prof.whineType === 'gearbox' && speedGate > 0) {
       const gF = clamp(380 + speed * 12 + rpm * 0.025, 340, Math.min(1450, nyq));
       this._whineOsc.frequency.setTargetAtTime(gF, now, 0.035);
       this._whineFilter.frequency.setTargetAtTime(gF, now, 0.035);
       this._whineFilter.Q.setTargetAtTime(1.9, now, 0.045);
-      this._whineNoiseGain.gain.setTargetAtTime(0.03 * clamp((speed - 4) / 32, 0, 1), now, 0.04);
-      this._whineGain.gain.setTargetAtTime(prof.whineLevel * clamp(speed / 45, 0.2, 1.05) * (0.45 + 0.55 * throttle), now, 0.045);
+      this._setNoiseGain(this._whineNoiseGain, 0.03 * speedGate * clamp((speed - NOISE_SPEED_MIN) / 32, 0, 1), now, 0.04);
+      this._setNoiseGain(this._whineGain, prof.whineLevel * speedGate * clamp(speed / 45, 0.2, 1.05) * (0.45 + 0.55 * throttle), now, 0.045);
     } else if (prof.whineType === 'turbo' && this._turboSpool > 0.05) {
       const tF = clamp(920 + this._turboSpool * 820 + rpm * 0.04, 800, Math.min(2100, nyq));
       this._whineOsc.frequency.setTargetAtTime(tF, now, 0.04);
       this._whineFilter.frequency.setTargetAtTime(tF, now, 0.04);
       this._whineFilter.Q.setTargetAtTime(1.7, now, 0.045);
-      this._whineNoiseGain.gain.setTargetAtTime(0.14 * clamp((speed - 3) / 28, 0, 1) * clamp(this._turboSpool, 0, 1), now, 0.045);
-      this._whineGain.gain.setTargetAtTime(prof.whineLevel * clamp(this._turboSpool, 0, 1.05), now, 0.045);
+      const turboNoise = speedGate > 0
+        ? 0.14 * speedGate * clamp((speed - NOISE_SPEED_MIN) / 28, 0, 1) * clamp(this._turboSpool, 0, 1)
+        : 0;
+      this._setNoiseGain(this._whineNoiseGain, turboNoise, now, 0.045);
+      this._setNoiseGain(this._whineGain, prof.whineLevel * clamp(this._turboSpool, 0, 1.05), now, 0.045);
     } else {
-      this._whineGain.gain.setTargetAtTime(0, now, 0.05);
+      this._setNoiseGain(this._whineNoiseGain, 0, now, 0.03);
+      this._setNoiseGain(this._whineGain, 0, now, 0.04);
     }
 
     if (prof.hasBov && this._turboSpool > 0.32 && this._prevThrottle > 0.45 && throttle < 0.20 && this._bovCd <= 0) {
@@ -349,62 +449,80 @@ export class AudioEngine {
       this._bovCd = 0.28;
     }
 
-    // ERS / Nitro smooth turbine
+    // ERS / Nitro smooth turbine (noise branch strictly speed-gated)
     if (boosting) {
       const jetF = clamp(680 + speed * 8 + rpm * 0.045, 620, Math.min(1750, nyq));
       this._ersOsc.frequency.setTargetAtTime(jetF * 0.62, now, 0.045);
       this._ersFilter.frequency.setTargetAtTime(jetF, now, 0.045);
-      this._ersGain.gain.setTargetAtTime(0.075, now, 0.045);
-    } else this._ersGain.gain.setTargetAtTime(0, now, 0.08);
+      this._setNoiseGain(this._ersNoiseGain, 0.48 * speedGate, now, 0.045);
+      this._setNoiseGain(this._ersGain, 0.075, now, 0.045);
+    } else {
+      this._setNoiseGain(this._ersNoiseGain, 0, now, 0.04);
+      this._setNoiseGain(this._ersGain, 0, now, 0.05);
+    }
 
     if (this._popCd > 0) this._popCd -= safeDt;
     if ((backfire > 0.75 || (this._prevThrottle > 0.38 && throttle < 0.18 && rpm > 6000)) && this._popCd <= 0) {
       this._playBackfirePop(backfire > 0.75 ? 0.72 : 0.48); this._popCd = 0.19;
     }
 
-    // Dry vs wet rubber tire scrub (warm, non-piercing)
-    const onRunoff = surface === 'runoff';
-    const sqAmt = !onGrass && maxSlip > 0.6 && speed > 2.5 ? clamp((maxSlip - 0.6) / 0.65, 0, 1) : 0;
+    // Dry vs wet rubber tire scrub (strictly 0.0 for speed <= 2.2 m/s)
+    const onRunoff = surface === 'runoff' || surface === 'gravel' || surface === 'dirt';
+    const sqAmt = !onGrass && maxSlip > 0.6 && speedGate > 0
+      ? speedGate * clamp((maxSlip - 0.6) / 0.65, 0, 1)
+      : 0;
     const sqBaseF = lerp(780 + sqAmt * 160, 540 + sqAmt * 120, wet) - (onRunoff ? 90 : 0);
     const sqQ = lerp(1.9, 1.3, wet);
     const sqMaxG = lerp(0.085, 0.058, wet) * (onRunoff ? 0.65 : 1.0);
     this._squealFilter.frequency.setTargetAtTime(clamp(sqBaseF, 240, nyq), now, 0.045);
     this._squealFilter.Q.setTargetAtTime(sqQ, now, 0.055);
-    this._squealGain.gain.setTargetAtTime(sqAmt * sqMaxG, now, 0.045);
+    this._setNoiseGain(this._squealGain, sqAmt * sqMaxG, now, 0.045);
 
-    // Grass / runoff rumble
-    const gLvl = onGrass && speed > 0.5 ? clamp((speed / 45) * 0.22 + Math.min(maxSlip, 1) * 0.05, 0, 0.28)
-      : onRunoff && speed > 1.0 ? clamp((speed / 50) * 0.12, 0, 0.15) : 0;
+    // Grass / runoff gravel rumble: strictly 0.0 for speed <= 2.2 m/s (no fixed idle/slip floor)
+    const gLvl = speedGate > 0
+      ? (onGrass
+        ? speedGate * clamp((speed / 45) * 0.22 + Math.min(maxSlip, 1) * 0.05, 0, 0.28)
+        : onRunoff
+          ? speedGate * clamp((speed / 50) * 0.12, 0, 0.15)
+          : 0)
+      : 0;
     this._grassFilter.frequency.setTargetAtTime(clamp((onGrass ? 115 : 185) + speed * 2.2, 85, 380), now, 0.06);
-    this._grassGain.gain.setTargetAtTime(gLvl, now, 0.055);
+    this._setNoiseGain(this._grassGain, gLvl, now, 0.055);
 
-    // Wind rush: silent when stationary/slow, smoothly ramps pitch & level with real vehicle speed
-    const vN = speed > 4.0 ? clamp((speed - 4.0) / 82, 0, 1.35) : 0;
-    const windLvl = vN > 0 ? clamp(Math.pow(vN, 2.1) * 0.13 + (boosting && speed > 10 ? 0.025 : 0), 0, 0.18) : 0;
+    // Wind rush: strictly 0.0 for speed <= 2.2 m/s, smoothly ramps pitch & level with real vehicle speed
+    const vN = speedGate > 0 ? clamp((speed - NOISE_SPEED_MIN) / 82, 0, 1.35) : 0;
+    const windLvl = speedGate > 0
+      ? speedGate * clamp(Math.pow(vN, 2.1) * 0.13 + (boosting && speed > 10 ? 0.025 : 0), 0, 0.18)
+      : 0;
     this._windFilter.frequency.setTargetAtTime(clamp(175 + speed * 14.5, 160, Math.min(1850, nyq)), now, 0.085);
-    this._windGain.gain.setTargetAtTime(windLvl, now, 0.085);
+    this._setNoiseGain(this._windGain, windLvl, now, 0.085);
 
-    // Rain ambience & softened wet tire spray
-    this._rainGain.gain.setTargetAtTime(wet > 0.05 ? wet * 0.042 : 0, now, 0.12);
-    const sprayG = wet > 0.05 && speed > 2.0 ? wet * clamp((speed / 48) * 0.08 + sqAmt * 0.025, 0, 0.105) : 0;
+    // Rain ambience & softened wet tire spray (strictly 0.0 for speed <= 2.2 m/s)
+    const rainG = wet > 0.05 && speedGate > 0 ? wet * speedGate * 0.042 : 0;
+    this._setNoiseGain(this._rainGain, rainG, now, 0.09);
+    const sprayG = wet > 0.05 && speedGate > 0
+      ? wet * speedGate * clamp((speed / 48) * 0.08 + sqAmt * 0.025, 0, 0.105)
+      : 0;
     this._sprayFilter.frequency.setTargetAtTime(clamp(1250 + speed * 18, 950, Math.min(2650, nyq)), now, 0.065);
-    this._sprayGain.gain.setTargetAtTime(sprayG, now, 0.065);
+    this._setNoiseGain(this._sprayGain, sprayG, now, 0.065);
 
-    // Continuous guardrail scrape (warmed up)
-    if (wallScrape > 0.02 && speed > 2.0) {
+    // Continuous guardrail scrape (strictly 0.0 for speed <= 2.2 m/s)
+    if (wallScrape > 0.02 && speedGate > 0) {
       this._scrapeOsc.frequency.setTargetAtTime(clamp(260 + speed * 5.5, 220, Math.min(920, nyq)), now, 0.035);
       this._scrapeFilter.frequency.setTargetAtTime(clamp(780 + speed * 15, 620, Math.min(1950, nyq)), now, 0.035);
-      this._scrapeGain.gain.setTargetAtTime(clamp(wallScrape * clamp(speed / 28, 0.3, 1.0) * 0.09, 0, 0.10), now, 0.03);
+      this._setNoiseGain(this._scrapeGain, speedGate * clamp(wallScrape * clamp(speed / 28, 0.3, 1.0) * 0.09, 0, 0.10), now, 0.03);
     } else {
-      this._scrapeGain.gain.setTargetAtTime(0, now, 0.05);
+      this._setNoiseGain(this._scrapeGain, 0, now, 0.035);
     }
 
-    // Kerb thump
-    if (onCurb && speed > 1.5) {
+    // Kerb thump (strictly 0.0 for speed <= 2.2 m/s)
+    if (onCurb && speedGate > 0) {
       this._curbLfo.frequency.setTargetAtTime(clamp(speed * 0.85, 5, 42), now, 0.03);
       this._curbOsc.frequency.setTargetAtTime(clamp(48 + speed * 0.55, 45, 92), now, 0.03);
-      this._curbGain.gain.setTargetAtTime(clamp((speed / 45) * 0.19, 0.04, 0.21), now, 0.025);
-    } else this._curbGain.gain.setTargetAtTime(0, now, 0.035);
+      this._setNoiseGain(this._curbGain, speedGate * clamp((speed / 45) * 0.19, 0.04, 0.21), now, 0.025);
+    } else {
+      this._setNoiseGain(this._curbGain, 0, now, 0.035);
+    }
     this._prevThrottle = throttle;
   }
 
@@ -437,15 +555,23 @@ export class AudioEngine {
     this._tone(115 + Math.random() * 22, 40, 0.09, 0.12 * amp, 'triangle', 0, this._cabinFilter);
   }
 
-  updateNearestAI(localPos, rpm = 0, speed = 0, closingSpeed = 0, aiCarId = 'rosso_gt') {
+  updateNearestAI(localPos, rpm = 0, speed = 0, closingSpeed = 0, aiCarId = 'rosso_gt', dt = 1 / 60) {
     if (!this._ready()) return;
+    const frameDt = clamp(safeNum(dt, 1 / 60), 0.001, 0.2);
+    const isFirst = !Number.isFinite(this._aiAudioAccum);
+    const droppingOut = !localPos && this._aiWasActive;
+    if (!isFirst) this._aiAudioAccum += frameDt;
+    if (!isFirst && !droppingOut && this._aiAudioAccum < 1 / 62) return;
+    this._aiAudioAccum = 0;
+
     const now = this._ctx.currentTime, nyq = this._ctx.sampleRate * 0.45;
-    if (!localPos) { this._aiGain.gain.setTargetAtTime(0, now, 0.08); return; }
+    if (!localPos) { this._aiWasActive = false; this._setNoiseGain(this._aiGain, 0, now, 0.06); return; }
     const x = Array.isArray(localPos) ? safeNum(localPos[0]) : safeNum(localPos.x);
     const y = Array.isArray(localPos) ? safeNum(localPos[1]) : safeNum(localPos.y);
     const z = Array.isArray(localPos) ? safeNum(localPos[2]) : safeNum(localPos.z);
     const safeRpm = clamp(safeNum(rpm), 0, 20000);
-    if (safeRpm < 50 || Math.hypot(x, y, z) > 180) { this._aiGain.gain.setTargetAtTime(0, now, 0.08); return; }
+    if (safeRpm < 50 || Math.hypot(x, y, z) > 180) { this._aiWasActive = false; this._setNoiseGain(this._aiGain, 0, now, 0.06); return; }
+    this._aiWasActive = true;
     if (this._aiPanner.positionX) {
       this._aiPanner.positionX.setTargetAtTime(x, now, 0.04);
       this._aiPanner.positionY.setTargetAtTime(y, now, 0.04);
@@ -457,7 +583,7 @@ export class AudioEngine {
     this._aiOsc1.frequency.setTargetAtTime(f, now, 0.03);
     this._aiOsc2.frequency.setTargetAtTime(clamp(f * 0.5, 20, nyq), now, 0.03);
     this._aiFilter.frequency.setTargetAtTime(clamp(280 + safeRpm * 0.09 + Math.max(0, safeNum(speed)) * 2.5, 160, Math.min(1400, nyq)), now, 0.05);
-    this._aiGain.gain.setTargetAtTime(0.045 + 0.055 * clamp(safeRpm / 9000, 0, 1.1), now, 0.06);
+    this._setNoiseGain(this._aiGain, 0.045 + 0.055 * clamp(safeRpm / 9000, 0, 1.1), now, 0.06);
   }
 
   _tone(f0, f1, dur, vol, type = 'sine', delay = 0, dest = null) {

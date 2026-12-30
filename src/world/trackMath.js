@@ -198,9 +198,36 @@ export function createTrackData(def) {
 
   function findNearestLocal(x, z, hint, win = 30) {
     let bestIdx = hint, bestD2 = Infinity;
-    for (let off = -win; off <= win; off++) {
-      const idx = (hint + off + sampleCount) % sampleCount, p = samples[idx].pos, d2 = (x - p.x) ** 2 + (z - p.z) ** 2;
-      if (d2 < bestD2) { bestD2 = d2; bestIdx = idx; }
+    const fastWin = win > 4 ? 4 : win;
+    let bestOff = 0;
+    for (let off = -fastWin; off <= fastWin; off++) {
+      let idx = hint + off;
+      if (idx < 0) idx += sampleCount;
+      else if (idx >= sampleCount) idx -= sampleCount;
+      const p = samples[idx].pos;
+      const dx = x - p.x, dz = z - p.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) { bestD2 = d2; bestIdx = idx; bestOff = off; }
+    }
+    if (win > fastWin && (bestOff === -fastWin || bestOff === fastWin || bestD2 > 225)) {
+      for (let off = -win; off < -fastWin; off++) {
+        let idx = hint + off;
+        if (idx < 0) idx += sampleCount;
+        else if (idx >= sampleCount) idx -= sampleCount;
+        const p = samples[idx].pos;
+        const dx = x - p.x, dz = z - p.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) { bestD2 = d2; bestIdx = idx; }
+      }
+      for (let off = fastWin + 1; off <= win; off++) {
+        let idx = hint + off;
+        if (idx < 0) idx += sampleCount;
+        else if (idx >= sampleCount) idx -= sampleCount;
+        const p = samples[idx].pos;
+        const dx = x - p.x, dz = z - p.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) { bestD2 = d2; bestIdx = idx; }
+      }
     }
     if (bestD2 > 2025) return findNearestGlobal(x, z);
     _nearestRes.index = bestIdx; _nearestRes.distSq = bestD2; return _nearestRes;
@@ -234,6 +261,7 @@ export function createTrackData(def) {
 
   const _tmpNormal = new THREE.Vector3(), _projNormal = new THREE.Vector3(), _projRight = new THREE.Vector3();
   const _projScratch = { index: 0, s: 0, lateral: 0, surface: 'asphalt', height: 0, normal: _projNormal, sample: null };
+  const _groundScratch = { height: 0, normal: _projNormal, surface: 'asphalt', mu: 1, lateral: 0, index: 0, s: 0, wallOffset, sample: null };
 
   function terrainNormal(x, z, out = _tmpNormal) {
     const e = 0.8;
@@ -242,14 +270,16 @@ export function createTrackData(def) {
 
   function _projectCore(x, z, hintIndex, outNormal) {
     const idx = (hintIndex >= 0 && hintIndex < sampleCount ? findNearestLocal(x, z, hintIndex, 30) : findNearestGlobal(x, z)).index;
-    const smp = samples[idx], prevIdx = (idx - 1 + sampleCount) % sampleCount, nextIdx = (idx + 1) % sampleCount;
+    const smp = samples[idx], prevIdx = idx === 0 ? sampleCount - 1 : idx - 1, nextIdx = idx + 1 === sampleCount ? 0 : idx + 1;
     const pP = samples[prevIdx].pos, pC = smp.pos, pN = samples[nextIdx].pos;
 
     const ax = pC.x - pP.x, az = pC.z - pP.z;
     const tA = Math.max(0, Math.min(1, ((x - pP.x) * ax + (z - pP.z) * az) / (ax * ax + az * az || 1)));
     const bx = pN.x - pC.x, bz = pN.z - pC.z;
     const tB = Math.max(0, Math.min(1, ((x - pC.x) * bx + (z - pC.z) * bz) / (bx * bx + bz * bz || 1)));
-    const usePrev = ((x - (pP.x + ax * tA)) ** 2 + (z - (pP.z + az * tA)) ** 2) < ((x - (pC.x + bx * tB)) ** 2 + (z - (pC.z + bz * tB)) ** 2);
+    const dAx = x - (pP.x + ax * tA), dAz = z - (pP.z + az * tA);
+    const dBx = x - (pC.x + bx * tB), dBz = z - (pC.z + bz * tB);
+    const usePrev = (dAx * dAx + dAz * dAz) < (dBx * dBx + dBz * dBz);
 
     let i0 = usePrev ? prevIdx : idx, i1 = usePrev ? idx : nextIdx, frac = usePrev ? tA : tB;
     let s0 = samples[i0], s1 = samples[i1];
@@ -259,20 +289,23 @@ export function createTrackData(def) {
 
     // Outside asphalt/curb, transition smoothly to C0 cross-section ray-bracket projection to eliminate inside-curve chord sawtooth on steep banked verges
     if (absLat > halfWidth + 1.5) {
-      const planeDist = (k) => { const sp = samples[k]; return (x - sp.pos.x) * sp.right.z - (z - sp.pos.z) * sp.right.x; };
-      const dC = planeDist(idx);
+      const dC = (x - smp.pos.x) * smp.right.z - (z - smp.pos.z) * smp.right.x;
       let rI0 = i0, rI1 = i1, rFrac = frac;
       if (dC >= -1e-6) {
         let cur = idx, d0 = dC;
         for (let step = 0; step < 4; step++) {
-          const nxt = (cur + 1) % sampleCount, d1 = planeDist(nxt);
+          const nxt = cur + 1 === sampleCount ? 0 : cur + 1;
+          const sp = samples[nxt];
+          const d1 = (x - sp.pos.x) * sp.right.z - (z - sp.pos.z) * sp.right.x;
           if (d1 <= 0 || step === 3) { rI0 = cur; rI1 = nxt; rFrac = d0 - d1 > 1e-4 ? Math.max(0, Math.min(1, d0 / (d0 - d1))) : 0; break; }
           cur = nxt; d0 = d1;
         }
       } else {
         let cur = idx, d1 = dC;
         for (let step = 0; step < 4; step++) {
-          const prv = (cur - 1 + sampleCount) % sampleCount, d0 = planeDist(prv);
+          const prv = cur === 0 ? sampleCount - 1 : cur - 1;
+          const sp = samples[prv];
+          const d0 = (x - sp.pos.x) * sp.right.z - (z - sp.pos.z) * sp.right.x;
           if (d0 >= 0 || step === 3) { rI0 = prv; rI1 = cur; rFrac = d0 - d1 > 1e-4 ? Math.max(0, Math.min(1, d0 / (d0 - d1))) : 1; break; }
           cur = prv; d1 = d0;
         }
@@ -329,7 +362,15 @@ export function createTrackData(def) {
   function getGroundAt(x, z, hintIndex = -1, wetFactor = 0, outNormal = null) {
     const p = _projectCore(x, z, hintIndex, outNormal);
     const mu = (SURFACE_MU[p.surface] ?? 0.55) * (wetFactor > 0 ? 1 - 0.22 * wetFactor : 1);
-    return { height: p.height, normal: p.normal, surface: p.surface, mu, lateral: p.lateral, index: p.index, s: p.s, wallOffset, sample: p.sample };
+    _groundScratch.height = p.height;
+    _groundScratch.normal = p.normal;
+    _groundScratch.surface = p.surface;
+    _groundScratch.mu = mu;
+    _groundScratch.lateral = p.lateral;
+    _groundScratch.index = p.index;
+    _groundScratch.s = p.s;
+    _groundScratch.sample = p.sample;
+    return _groundScratch;
   }
 
   function getSampleAtS(s) {

@@ -1,52 +1,48 @@
 import * as THREE from 'three';
-import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
-import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import {
+  EffectComposer,
+  RenderPass,
+  EffectPass,
+  BloomEffect,
+  BlendFunction,
+  ToneMappingEffect,
+  ToneMappingMode,
+  SMAAEffect,
+  SMAAPreset,
+  EdgeDetectionMode,
+} from 'postprocessing';
+import { N8AOPostPass } from 'n8ao';
 import { QUALITY_PRESETS } from '../core/settings.js';
-
-const SpeedFXShader = {
-  uniforms: { tDiffuse: { value: null }, uSpeedNorm: { value: 0 }, uBoost: { value: 0 }, uVignette: { value: 0.14 }, uTime: { value: 0 } },
-  vertexShader: `varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-  fragmentShader: `uniform sampler2D tDiffuse;uniform float uSpeedNorm,uBoost,uVignette,uTime;varying vec2 vUv;
-    float hash1(float n){return fract(sin(n)*43758.5453123);}
-    void main(){
-      vec2 c=vUv-.5; float dist=length(c); vec2 dir=dist>.0001?c/dist:vec2(0.);
-      float warp=clamp(uSpeedNorm*uSpeedNorm+uBoost*.7,0.,1.2);
-      float blur=warp*smoothstep(.24,.82,dist)*(.007+uBoost*.005);
-      float ca=(.00018+uSpeedNorm*.00045+uBoost*.0008)*dist;
-      vec3 col=vec3(texture2D(tDiffuse,vUv+dir*ca).r,texture2D(tDiffuse,vUv).g,texture2D(tDiffuse,vUv-dir*ca).b);
-      if(blur>.0003){
-        for(int i=1;i<5;i++) col+=texture2D(tDiffuse,vUv-dir*blur*(float(i)/4.)).rgb;
-        col/=5.;
-      }
-      float streakMask=max(smoothstep(.28,.95,uSpeedNorm)*.045,smoothstep(.08,1.,uBoost)*.07);
-      if(streakMask>.002&&dist>.38){
-        float ang=atan(c.y,c.x);
-        float bin=floor((ang+3.14159265)*14.);
-        float rnd=hash1(bin+floor(uTime*18.)*.17);
-        float rad=smoothstep(.40,.72,dist);
-        float line=smoothstep(.84,.98,fract(ang*22.+sin(bin*3.1)*2.))*step(.52,rnd);
-        float pulse=.6+.4*sin(dist*24.-uTime*28.+rnd*6.28);
-        col=mix(col,vec3(.86,.94,1.),line*rad*pulse*streakMask);
-      }
-      float luma=dot(col,vec3(.2126,.7152,.0722));
-      col*=mix(vec3(.96,.99,1.05),vec3(1.04,1.00,.95),smoothstep(.05,.75,luma));
-      col=max(mix(vec3(luma),col,1.08),vec3(0.));
-      col*=1.-smoothstep(.48,1.08,dist*1.4)*(uVignette+uSpeedNorm*.07+uBoost*.06);
-      gl_FragColor=vec4(col,1.);
-    }`,
-};
+import {
+  AerialPerspectiveEffect,
+  LinearExposureEffect,
+  CinematicGradeEffect,
+  SpeedFXEffect,
+} from './postEffects.js';
 
 export class GameRenderer {
   constructor(canvas, scene, camera, qualityKey = 'high') {
-    this.canvas = canvas; this.scene = scene; this.camera = camera;
+    this.canvas = canvas;
+    this.scene = scene;
+    this.camera = camera;
     this.qualityKey = qualityKey;
     this.preset = QUALITY_PRESETS[qualityKey] || QUALITY_PRESETS.high;
     this.dynamicDprScale = 1.0;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, precision: 'highp', powerPreference: 'high-performance', stencil: false });
+    this._exposure = 0.88;
+    this._bloomIntensity = 0.28;
+    this._bloomThreshold = 1.15;
+    this._aoIntensity = 1.4;
+    this._showroomMode = false;
+    this._savedGrade = null;
+    this._savedAtmo = null;
+
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false,
+      precision: 'highp',
+      powerPreference: 'high-performance',
+      stencil: false,
+    });
     this.renderer.info.autoReset = false;
 
     let rStr = '';
@@ -59,8 +55,8 @@ export class GameRenderer {
     this.isSoftwareRenderer = /SwiftShader|llvmpipe|Software|Mesa OffScreen/i.test(this.gpuRenderer);
     this.isCoarsePointer = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches;
 
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.0;
+    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.toneMappingExposure = this._exposure;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = this.preset.shadowsEnabled;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -69,25 +65,86 @@ export class GameRenderer {
     this.renderer.setPixelRatio(this._computePixelRatio(qualityKey, this.preset));
     this.renderer.setSize(w, h, false);
 
-    const pw = this.preset.postMode === 'off' ? 1 : w, ph = this.preset.postMode === 'off' ? 1 : h;
+    const db = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    const pw = Math.max(1, db.x || w);
+    const ph = Math.max(1, db.y || h);
+
     const gl = this.renderer.getContext();
     const hasHalfFloatRT = !!(this.renderer.capabilities.isWebGL2
       ? gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
       : gl.getExtension('EXT_color_buffer_half_float'));
-    const rt = new THREE.WebGLRenderTarget(pw, ph, { type: hasHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType, samples: 0 });
-    this.composer = new EffectComposer(this.renderer, rt);
+
+    this.composer = new EffectComposer(this.renderer, {
+      frameBufferType: hasHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      multisampling: 0,
+    });
+
     this.renderPass = new RenderPass(this.scene, this.camera);
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(pw, ph), 0.16, 0.28, 1.45);
-    this.speedPass = new ShaderPass(SpeedFXShader);
-    this.outputPass = new OutputPass();
-    this.smaaPass = new SMAAPass();
-    for (const p of [this.renderPass, this.bloomPass, this.speedPass, this.outputPass, this.smaaPass]) this.composer.addPass(p);
+
+    // Contact ambient occlusion (car underbody, guardrails, curbs, building bases)
+    this.n8aoPass = new N8AOPostPass(this.scene, this.camera, pw, ph);
+    // Prevent N8AO from auto-enabling transparencyAware triple-render + extra shadow passes
+    this.n8aoPass.autoDetectTransparency = false;
+    this.n8aoPass.configuration.transparencyAware = false;
+    this.n8aoPass.configuration.aoRadius = 1.4;
+    this.n8aoPass.configuration.distanceFalloff = 1.25;
+    this.n8aoPass.configuration.intensity = this._aoIntensity;
+    this.n8aoPass.configuration.color.setHex(0x1e2328);
+    this.n8aoPass.configuration.halfRes = true;
+    this.n8aoPass.configuration.screenSpaceRadius = false;
+    this.n8aoPass.configuration.aoSamples = 12;
+    this.n8aoPass.configuration.denoiseSamples = 4;
+    this.n8aoPass.configuration.denoiseRadius = 8;
+    this.n8aoPass.configuration.denoiseIterations = 2;
+
+    // Pass 3: Aerial perspective + linear HDR exposure (runs before Bloom so Bloom sees true exposed/scattered HDR)
+    this.aerialEffect = new AerialPerspectiveEffect();
+    this.exposureEffect = new LinearExposureEffect(this._exposure);
+    this.atmoPass = new EffectPass(this.camera, this.aerialEffect, this.exposureEffect);
+
+    // Pass 4: Mipmap HDR Bloom + ACES Filmic Tone Mapping + split-tone color grading & highlight shoulder
+    const initialBloomOn = this.preset.bloom !== undefined ? !!this.preset.bloom : this.preset.postMode === 'full';
+    this.bloomEffect = new BloomEffect({
+      blendFunction: initialBloomOn ? BlendFunction.SCREEN : BlendFunction.SKIP,
+      mipmapBlur: true,
+      luminanceThreshold: this._bloomThreshold,
+      luminanceSmoothing: 0.22,
+      intensity: this._bloomIntensity,
+      radius: 0.68,
+      levels: 5,
+    });
+    this.bloomEffect.luminancePass.resolution.scale = 0.5;
+    const origBloomUpdate = this.bloomEffect.update.bind(this.bloomEffect);
+    this.bloomEffect.update = (renderer, inputBuffer, deltaTime) => {
+      if (this.bloomEffect.blendMode.blendFunction === BlendFunction.SKIP) return;
+      origBloomUpdate(renderer, inputBuffer, deltaTime);
+    };
+    this.toneMappingEffect = new ToneMappingEffect({ mode: ToneMappingMode.ACES_FILMIC });
+    this.gradeEffect = new CinematicGradeEffect();
+    this.postPass = new EffectPass(this.camera, this.bloomEffect, this.toneMappingEffect, this.gradeEffect);
+
+    // Pass 5: SpeedFX (only enabled when speed/boost > 0 to save fill-rate when stationary/low-speed)
+    this.speedEffect = new SpeedFXEffect();
+    this.speedPass = new EffectPass(this.camera, this.speedEffect);
+    this.speedPass.enabled = false;
+
+    // Pass 6: SMAA anti-aliasing (also handles final linear -> sRGB output encoding)
+    this.smaaEffect = new SMAAEffect({ preset: SMAAPreset.MEDIUM, edgeDetectionMode: EdgeDetectionMode.COLOR });
+    this.smaaPass = new EffectPass(this.camera, this.smaaEffect);
+
+    for (const p of [this.renderPass, this.n8aoPass, this.atmoPass, this.postPass, this.speedPass, this.smaaPass]) {
+      this.composer.addPass(p);
+    }
 
     this.applyQuality(qualityKey);
     this._onResize = this.resize.bind(this);
     window.addEventListener('resize', this._onResize);
     window.addEventListener('orientationchange', this._onResize);
     window.visualViewport?.addEventListener('resize', this._onResize);
+  }
+
+  usesAerialPerspective() {
+    return this.preset.postMode !== 'off';
   }
 
   _getViewportSize() {
@@ -133,24 +190,124 @@ export class GameRenderer {
     this.renderer.setPixelRatio(this._computePixelRatio(qualityKey, p));
     this.renderer.shadowMap.enabled = p.shadowsEnabled;
     this.renderer.shadowMap.needsUpdate = true;
-    this.bloomPass.enabled = p.bloom !== undefined ? !!p.bloom : (p.postMode === 'full' || p.postMode === 'partial');
-    this.speedPass.enabled = p.postMode === 'full';
+
+    const usePost = p.postMode !== 'off';
+    this.renderer.toneMapping = usePost ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = this._exposure;
+
+    const isFull = p.postMode === 'full';
+    const isUltra = qualityKey === 'ultra';
+    this.n8aoPass.enabled = isFull;
+    if (isFull) {
+      this.n8aoPass.configuration.aoSamples = isUltra ? 16 : 12;
+      this.n8aoPass.configuration.denoiseSamples = isUltra ? 6 : 4;
+      this.n8aoPass.configuration.intensity = this._showroomMode ? 1.45 : this._aoIntensity;
+    }
+
+    const bloomOn = p.bloom !== undefined ? !!p.bloom : isFull;
+    const targetBloomBlend = bloomOn ? BlendFunction.SCREEN : BlendFunction.SKIP;
+    if (this.bloomEffect.blendMode.blendFunction !== targetBloomBlend) {
+      this.bloomEffect.blendMode.blendFunction = targetBloomBlend;
+    }
+    this.bloomEffect.blendMode.opacity.value = bloomOn ? 1.0 : 0.0;
+    this.bloomEffect.intensity = bloomOn ? this._bloomIntensity : 0.0;
+
     this.smaaPass.enabled = !!p.aa;
+    this.aerialEffect.uniforms.get('uEnabled').value = usePost && !this._showroomMode ? 1.0 : 0.0;
+    this.speedPass.enabled = isFull && (this.speedEffect.uniforms.get('uSpeedNorm').value > 0.001 || this.speedEffect.uniforms.get('uBoost').value > 0.001);
     this.resize();
   }
 
   setSceneCamera(scene, camera) {
-    this.scene = scene; this.camera = camera;
-    this.renderPass.scene = scene; this.renderPass.camera = camera;
+    this.scene = scene;
+    this.camera = camera;
+    this.composer.setMainScene(scene);
+    this.composer.setMainCamera(camera);
+    this.n8aoPass.scene = scene;
+    this.n8aoPass.camera = camera;
   }
 
-  setExposure(exp) { this.renderer.toneMappingExposure = exp; }
-  setBloomStrength(str) { this.bloomPass.strength = str; }
+  setShowroomMode(on) {
+    this._showroomMode = !!on;
+    this.aerialEffect.uniforms.get('uEnabled').value = this.preset.postMode !== 'off' && !this._showroomMode ? 1.0 : 0.0;
+    this.n8aoPass.configuration.intensity = this._showroomMode ? 1.45 : this._aoIntensity;
+    if (this._showroomMode) {
+      const gu = this.gradeEffect.uniforms;
+      gu.get('uShadowTint').value.set(0.98, 0.99, 1.02);
+      gu.get('uHighlightTint').value.set(1.02, 1.01, 0.99);
+      gu.get('uSaturation').value = 1.04;
+      gu.get('uContrast').value = 1.02;
+      gu.get('uVignette').value = 0.08;
+      gu.get('uShoulder').value = 0.90;
+    } else if (this._savedGrade) {
+      this.setColorGrade(this._savedGrade);
+    }
+  }
+
+  setExposure(exp) {
+    this._exposure = exp;
+    this.exposureEffect.uniforms.get('uExposure').value = exp;
+    this.renderer.toneMappingExposure = exp;
+  }
+
+  setBloomStrength(str) {
+    this._bloomIntensity = str;
+    const bloomOn = this.preset.bloom !== undefined ? !!this.preset.bloom : this.preset.postMode === 'full';
+    this.bloomEffect.intensity = bloomOn ? str : 0.0;
+  }
+
+  setBloomConfig({ intensity, threshold } = {}) {
+    if (intensity !== undefined) this.setBloomStrength(intensity);
+    if (threshold !== undefined) {
+      this._bloomThreshold = threshold;
+      this.bloomEffect.luminanceMaterial.threshold = threshold;
+    }
+  }
+
+  setAtmosphere(cfg = {}) {
+    this._savedAtmo = cfg;
+    const u = this.aerialEffect.uniforms;
+    if (cfg.sunDir) u.get('uSunDir').value.copy(cfg.sunDir).normalize();
+    if (cfg.horizonColor !== undefined) u.get('uHorizonColor').value.copy(cfg.horizonColor);
+    if (cfg.midColor !== undefined) u.get('uMidColor').value.copy(cfg.midColor);
+    if (cfg.zenithColor !== undefined) u.get('uZenithColor').value.copy(cfg.zenithColor);
+    if (cfg.sunGlowColor !== undefined) u.get('uSunGlowColor').value.copy(cfg.sunGlowColor);
+    if (cfg.density !== undefined) u.get('uDensity').value = cfg.density;
+    if (cfg.heightFalloff !== undefined) u.get('uHeightFalloff').value = cfg.heightFalloff;
+    if (cfg.baseHeight !== undefined) u.get('uBaseHeight').value = cfg.baseHeight;
+    if (cfg.mieStrength !== undefined) u.get('uMieStrength').value = cfg.mieStrength;
+    if (cfg.miePower !== undefined) u.get('uMiePower').value = cfg.miePower;
+    if (cfg.maxOpacity !== undefined) u.get('uMaxOpacity').value = cfg.maxOpacity;
+    if (cfg.aoColor !== undefined) this.n8aoPass.configuration.color.setHex(cfg.aoColor);
+    if (cfg.aoIntensity !== undefined) {
+      this._aoIntensity = cfg.aoIntensity;
+      if (!this._showroomMode) this.n8aoPass.configuration.intensity = cfg.aoIntensity;
+    }
+    u.get('uEnabled').value = this.preset.postMode !== 'off' && !this._showroomMode ? 1.0 : 0.0;
+  }
+
+  setColorGrade(cfg = {}) {
+    this._savedGrade = cfg;
+    if (this._showroomMode) return;
+    const u = this.gradeEffect.uniforms;
+    if (cfg.shadowTint) u.get('uShadowTint').value.set(cfg.shadowTint[0], cfg.shadowTint[1], cfg.shadowTint[2]);
+    if (cfg.highlightTint) u.get('uHighlightTint').value.set(cfg.highlightTint[0], cfg.highlightTint[1], cfg.highlightTint[2]);
+    if (cfg.saturation !== undefined) u.get('uSaturation').value = cfg.saturation;
+    if (cfg.contrast !== undefined) u.get('uContrast').value = cfg.contrast;
+    if (cfg.vignette !== undefined) u.get('uVignette').value = cfg.vignette;
+    if (cfg.shoulder !== undefined) u.get('uShoulder').value = cfg.shoulder;
+  }
 
   setSpeedFX(speedMs, boostFactor = 0, elapsed = 0) {
-    this.speedPass.uniforms.uSpeedNorm.value = Math.max(0, Math.min(1, (speedMs - 36) / 56));
-    this.speedPass.uniforms.uBoost.value = Math.max(0, Math.min(1, boostFactor));
-    this.speedPass.uniforms.uTime.value = elapsed;
+    const sNorm = Math.max(0, Math.min(1, (speedMs - 30) / 55));
+    const bNorm = Math.max(0, Math.min(1, boostFactor));
+    this.gradeEffect.uniforms.get('uSpeedNorm').value = sNorm;
+    this.gradeEffect.uniforms.get('uBoost').value = bNorm;
+    const su = this.speedEffect.uniforms;
+    su.get('uSpeedNorm').value = sNorm;
+    su.get('uBoost').value = bNorm;
+    su.get('uTime').value = elapsed;
+    this.speedPass.enabled = this.preset.postMode === 'full' && (sNorm > 0.001 || bNorm > 0.001);
   }
 
   resize() {
@@ -160,18 +317,33 @@ export class GameRenderer {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     if (this.preset.postMode !== 'off') {
-      const dpr = this.renderer.getPixelRatio();
-      this.composer.setPixelRatio(dpr);
-      this.composer.setSize(w, h);
-      if (this.bloomPass.enabled) this.bloomPass.setSize(Math.max(1, Math.round(w * dpr * 0.5)), Math.max(1, Math.round(h * dpr * 0.5)));
-      if (this.smaaPass.enabled) this.smaaPass.setSize(Math.max(1, Math.round(w * dpr)), Math.max(1, Math.round(h * dpr)));
+      this.composer.setSize(w, h, false);
     }
+  }
+
+  warmup(scene = this.scene, camera = this.camera) {
+    if (!scene || !camera) return;
+    if (scene !== this.scene || camera !== this.camera) {
+      this.setSceneCamera(scene, camera);
+    }
+    scene.updateMatrixWorld(true);
+    camera.updateMatrixWorld(true);
+    try {
+      this.renderer.compile(scene, camera);
+    } catch {
+      // ignore driver-specific compile warnings
+    }
+    this.render();
   }
 
   render() {
     this.renderer.info.reset();
-    if (this.preset.postMode === 'off') this.renderer.render(this.scene, this.camera);
-    else this.composer.render();
+    if (this.preset.postMode === 'off') {
+      this.renderer.render(this.scene, this.camera);
+    } else {
+      this.aerialEffect.syncCamera(this.camera);
+      this.composer.render();
+    }
   }
 
   getInfo() {
@@ -183,6 +355,7 @@ export class GameRenderer {
     window.removeEventListener('resize', this._onResize);
     window.removeEventListener('orientationchange', this._onResize);
     window.visualViewport?.removeEventListener('resize', this._onResize);
-    this.composer.dispose(); this.renderer.dispose();
+    this.composer.dispose();
+    this.renderer.dispose();
   }
 }

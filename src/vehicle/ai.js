@@ -88,6 +88,7 @@ export class AIDriver {
     this.avoidOffset = 0; this._prevSteer = 0;
     this._target = new THREE.Vector3(); this._fwd = new THREE.Vector3();
     this._right = new THREE.Vector3(); this._toTarget = new THREE.Vector3();
+    this._inputOut = { throttle: 0, brake: 0, steer: 0, boost: false, handbrake: false, shiftUp: false, shiftDown: false, isKeyboardSteer: false, isAI: true, slipstreamFactor: 0 };
   }
 
   rebuildProfile(isRain = false) {
@@ -235,6 +236,17 @@ export class AIDriver {
       && car.ers > (combatBoost ? 0.36 : 0.58) && throttle > 0.82 && absBodySlip < 0.065 && absLat < halfWidth - 1.4
       && (!blockingCar || closestAlong > 9.0);
 
-    return { throttle, brake, steer, boost, handbrake: false, shiftUp: false, shiftDown: false, isKeyboardSteer: false, isAI: true };
+    const out = this._inputOut;
+    out.throttle = throttle;
+    out.brake = brake;
+    out.steer = steer;
+    out.boost = boost;
+    out.handbrake = false;
+    out.shiftUp = false;
+    out.shiftDown = false;
+    out.isKeyboardSteer = false;
+    out.isAI = true;
+    out.slipstreamFactor = 0;
+    return out;
   }
 }

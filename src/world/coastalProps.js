@@ -18,11 +18,8 @@ const coastalModelCache = new Map();
 let coastalPreloadPromise = null;
 
 function resolveAssetUrl(relPath) {
-  try {
-    return new URL(`../../${relPath}`, import.meta.url).href;
-  } catch {
-    return relPath;
-  }
+  const base = (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) || './';
+  return base + relPath;
 }
 
 function loadSingleCoastalGlb(loader, key) {
@@ -129,6 +126,15 @@ function mergeList(geos) {
   return m;
 }
 
+const REFLECTION_LAYER = 1;
+
+function enableReflectionLayer(obj) {
+  if (!obj) return;
+  obj.traverse((c) => {
+    if (c.isMesh) c.layers.enable(REFLECTION_LAYER);
+  });
+}
+
 function mkInstanced(geo, mat, matrices, colors = null) {
   const inst = new THREE.InstancedMesh(geo, mat, matrices.length);
   for (let i = 0; i < matrices.length; i++) {
@@ -137,7 +143,20 @@ function mkInstanced(geo, mat, matrices, colors = null) {
   }
   inst.instanceMatrix.needsUpdate = true;
   if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  inst.computeBoundingSphere();
   return inst;
+}
+
+function partitionQuadrants(matrices, colors, cx, cz) {
+  const qMats = [[], [], [], []];
+  const qCols = colors ? [[], [], [], []] : null;
+  for (let i = 0; i < matrices.length; i++) {
+    const m = matrices[i];
+    const q = (m.elements[12] >= cx ? 1 : 0) | (m.elements[14] >= cz ? 2 : 0);
+    qMats[q].push(m);
+    if (qCols) qCols[q].push(colors[i]);
+  }
+  return { qMats, qCols };
 }
 
 function makeSignTexture(title, sub, bgHex, accentHex, textHex = '#ebe7de') {
@@ -240,10 +259,13 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
   if (gantryGlb) {
     // Widen X slightly (1.06x) so beveled concrete plinth bases sit cleanly outside ±20.5m guardrails with zero pokethrough
     gantryGlb.scale.set(1.06, 1.0, 1.0);
+    enableReflectionLayer(gantryGlb);
     gantryGroup.add(gantryGlb);
   } else {
     const fbMat = new THREE.MeshStandardMaterial({ color: 0x252c36, roughness: 0.44, metalness: 0.62 });
-    gantryGroup.add(new THREE.Mesh(new THREE.BoxGeometry(gW + 1.8, 1.8, 1.7).translate(0, gH + 0.15, 0), fbMat));
+    const fbMesh = new THREE.Mesh(new THREE.BoxGeometry(gW + 1.8, 1.8, 1.7).translate(0, gH + 0.15, 0), fbMat);
+    fbMesh.layers.enable(REFLECTION_LAYER);
+    gantryGroup.add(fbMesh);
   }
 
   const signPlaneGeo = mergeList([
@@ -251,6 +273,7 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
     new THREE.PlaneGeometry(28.0, 1.52).rotateY(Math.PI).translate(0, gH + 0.16, -0.94),
   ]);
   const signMesh = new THREE.Mesh(signPlaneGeo, gantrySignMat);
+  signMesh.layers.enable(REFLECTION_LAYER);
   gantryGroup.add(signMesh);
 
   const startBulbInst = new THREE.InstancedMesh(new THREE.CircleGeometry(0.24, 14), new THREE.MeshBasicMaterial({ color: 0xffffff }), 10);
@@ -266,6 +289,7 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
   }
   startBulbInst.instanceMatrix.needsUpdate = true;
   if (startBulbInst.instanceColor) startBulbInst.instanceColor.needsUpdate = true;
+  startBulbInst.computeBoundingSphere();
   gantryGroup.add(startBulbInst);
 
   const flagAnchors = [-gW * 0.5, gW * 0.5];
@@ -295,11 +319,14 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
   const pitGroup = new THREE.Group();
   const pitGlb = cloneGlbScene('pit_complex', false, warmEmissiveMats, isNight);
   if (pitGlb) {
+    enableReflectionLayer(pitGlb);
     pitGroup.add(pitGlb);
     shadowCasters.push(pitGlb);
   }
   const pitSignGeo = new THREE.PlaneGeometry(36.0, 2.05).rotateY(-Math.PI * 0.5).translate(-12.96, 10.62, 0);
-  pitGroup.add(new THREE.Mesh(pitSignGeo, pitSignMat));
+  const pitSignMesh = new THREE.Mesh(pitSignGeo, pitSignMat);
+  pitSignMesh.layers.enable(REFLECTION_LAYER);
+  pitGroup.add(pitSignMesh);
 
   // Pulsing aviation warning beacon at tower mast tip
   const pitBeacon = new THREE.Mesh(new THREE.SphereGeometry(0.38, 10, 8), beaconMat);
@@ -313,6 +340,7 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
   });
   const pitApron = new THREE.Mesh(new THREE.BoxGeometry(24.0, 0.36, 134.0).translate(-2.0, -0.04, -5.0), pitApronMat);
   pitApron.receiveShadow = true;
+  pitApron.layers.enable(REFLECTION_LAYER);
   pitGroup.add(pitApron);
 
   // Architectural structural details on pit_complex: 2F balcony vertical stanchions, V-column anchor footings & rooftop HVAC units
@@ -358,12 +386,15 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
         }
       }
     });
+    enableReflectionLayer(techGlb);
     techGroup.add(techGlb);
     shadowCasters.push(techGlb);
   }
   // Track-facing fascia sign on upper red container
   const techSignGeo = new THREE.PlaneGeometry(14.0, 1.35).rotateY(Math.PI * 0.5).translate(-3.0, 6.92, 1.8);
-  techGroup.add(new THREE.Mesh(techSignGeo, techSignMat));
+  const techSignMesh = new THREE.Mesh(techSignGeo, techSignMat);
+  techSignMesh.layers.enable(REFLECTION_LAYER);
+  techGroup.add(techSignMesh);
 
   const techBeacon = new THREE.Mesh(new THREE.SphereGeometry(0.34, 10, 8), beaconMat);
   techBeacon.position.set(-5.5, 28.4, 38.5);
@@ -398,8 +429,10 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
     techConcParts.push(new THREE.BoxGeometry(1.85, 0.56, 2.4).translate(-6.4, 3.92, cz));
     techSteelParts.push(new THREE.BoxGeometry(0.12, 0.34, 1.8).translate(-5.42, 3.94, cz));
   }
+  const techConcMesh = new THREE.Mesh(mergeList(techConcParts), pitDetConc);
+  techConcMesh.layers.enable(REFLECTION_LAYER);
   techGroup.add(
-    new THREE.Mesh(mergeList(techConcParts), pitDetConc),
+    techConcMesh,
     new THREE.Mesh(mergeList(techSteelParts), pitDetSteel)
   );
 
@@ -434,11 +467,18 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
     return false;
   }
 
-  function setStartLights(stage) {
+  let lastLightLit = -1;
+  let lastLightGo = false;
+  function setStartLights(litCount, isGo = false) {
+    const go = !!isGo || litCount === 6;
+    const lit = go ? 6 : (litCount | 0);
+    if (lit === lastLightLit && go === lastLightGo) return;
+    lastLightLit = lit;
+    lastLightGo = go;
     for (let i = 0; i < 5; i++) {
-      if (stage === 0) color.setRGB(0.16, 0.03, 0.03);
-      else if (stage === 6) color.setRGB(0.14, 0.96, 0.34);
-      else if (i < stage) color.setRGB(1.0, 0.14, 0.08);
+      if (go) color.setRGB(0.14, 0.96, 0.34);
+      else if (lit === 0) color.setRGB(0.16, 0.03, 0.03);
+      else if (i < lit) color.setRGB(1.0, 0.14, 0.08);
       else color.setRGB(0.16, 0.03, 0.03);
       startBulbInst.setColorAt(i * 2, color);
       startBulbInst.setColorAt(i * 2 + 1, color);
@@ -472,6 +512,7 @@ export function buildCoastalStartComplex(track, textures, density, isNight, shad
     setNightMode,
     update,
     concDarkMat,
+    flagsMesh,
   };
 }
 
@@ -825,6 +866,7 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
   const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
   oceanMesh.position.y = seaLevel;
   oceanMesh.name = 'coastal_ocean';
+  oceanMesh.layers.enable(REFLECTION_LAYER);
   group.add(oceanMesh);
 
   // --- 2B. Sculpted Blender Lighthouse + Rotating Soft-Fading Golden Beams ---
@@ -836,6 +878,7 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
   lhGroup.position.copy(lhPos);
   const lhGlb = cloneGlbScene('coastal_lighthouse', false, duskGlowMats, isNight);
   if (lhGlb) {
+    enableReflectionLayer(lhGlb);
     lhGroup.add(lhGlb);
   }
 
@@ -888,6 +931,7 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     const bGroup = new THREE.Group();
     const bGlb = cloneGlbScene('coastal_bridge', false, duskGlowMats, isNight);
     if (bGlb) {
+      enableReflectionLayer(bGlb);
       bGroup.add(bGlb);
     }
     const bTex = makeSignTexture(bs.title, bs.sub, bs.bg, bs.accent);
@@ -901,7 +945,9 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
       new THREE.PlaneGeometry(span - 5.2, 2.20).translate(0, clearH + 1.50, 2.18),
       new THREE.PlaneGeometry(span - 5.2, 2.20).rotateY(Math.PI).translate(0, clearH + 1.50, -2.18),
     ]);
-    bGroup.add(new THREE.Mesh(bSignGeo, bSignMat));
+    const bSignMesh = new THREE.Mesh(bSignGeo, bSignMat);
+    bSignMesh.layers.enable(REFLECTION_LAYER);
+    bGroup.add(bSignMesh);
     bGroup.position.copy(s.pos);
     bGroup.quaternion.setFromRotationMatrix(mTmp.makeBasis(s.right, new THREE.Vector3(0, 1, 0), s.tangent.clone().negate()));
     group.add(bGroup);
@@ -955,7 +1001,11 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
       })
     : [];
 
-  function updateBoats(elapsed) {
+  let lastBoatUpdate = -1;
+  function updateBoats(elapsed, force = false) {
+    if (!force && lastBoatUpdate >= 0 && Math.abs(elapsed - lastBoatUpdate) < (1 / 30)) return;
+    lastBoatUpdate = elapsed;
+
     for (let i = 0; i < yachtDefs.length; i++) {
       const b = yachtDefs[i];
       const wy = seaLevel + sampleGerstnerHeight(b.x, b.z, elapsed) - 0.12;
@@ -986,57 +1036,86 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     }
     for (const inst of sailInsts) inst.instanceMatrix.needsUpdate = true;
   }
-  updateBoats(0);
+  updateBoats(0, true);
+  for (const inst of yachtInsts) {
+    inst.computeBoundingSphere();
+    if (inst.boundingSphere) inst.boundingSphere.radius += 1.5;
+  }
+  for (const inst of sailInsts) {
+    inst.computeBoundingSphere();
+    if (inst.boundingSphere) inst.boundingSphere.radius += 1.5;
+  }
 
-  // --- 2E. Instanced Blender Palm Trees (coastal_palm.glb -> 3 draw calls for ~135 palms!) ---
+  // --- 2E. Instanced Blender Palm Trees (2x2 spatial quadrants for tight camera/shadow frustum culling) ---
   const palmParts = extractGlbParts('coastal_palm', null, isNight);
   const palmMats = [];
-  const targetPalms = Math.max(45, Math.floor(135 * density));
-  for (let i = 0; i < sampleCount && palmMats.length < targetPalms; i += Math.max(8, Math.floor(sampleCount / (targetPalms * 1.35)))) {
+  const palmCoords = [];
+  const targetPalms = Math.max(32, Math.floor(72 * density));
+  const palmStep = Math.max(12, Math.floor(sampleCount / (targetPalms * 1.45)));
+  for (let i = 0; i < sampleCount && palmMats.length < targetPalms; i += palmStep) {
     const s = samples[i];
     for (const side of [-1, 1]) {
-      if (rand() > 0.68) continue;
-      const dist = wallOffset + 5.5 + rand() * 38;
+      if (rand() > 0.56) continue;
+      const dist = wallOffset + 6.0 + rand() * 32;
       const px = s.pos.x + s.right.x * side * dist + (rand() - 0.5) * 6;
       const pz = s.pos.z + s.right.z * side * dist + (rand() - 0.5) * 6;
-      if (Math.abs(track.project({ x: px, y: 0, z: pz }, -1).lateral) < wallOffset + 4.0) continue;
+      if (Math.abs(track.project({ x: px, y: 0, z: pz }, -1).lateral) < wallOffset + 4.5) continue;
       if (isBlockedByProps(px, pz, 1.0, 3.0, 7.0)) continue;
+      let tooClose = false;
+      for (let p = 0; p < palmCoords.length; p++) {
+        const dx = px - palmCoords[p][0], dz = pz - palmCoords[p][1];
+        if (dx * dx + dz * dz < 144) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
       const py = terrainHeight(px, pz);
       if (py < seaLevel + 1.0) continue;
       dummy.position.set(px, py - 0.15, pz);
       dummy.rotation.set((rand() - 0.5) * 0.10, rand() * Math.PI * 2, (rand() - 0.5) * 0.10);
-      const sc = 0.82 + rand() * 0.44;
+      const sc = 0.84 + rand() * 0.42;
       dummy.scale.set(sc, sc * (0.90 + rand() * 0.24), sc);
       dummy.updateMatrix();
       palmMats.push(dummy.matrix.clone());
+      palmCoords.push([px, pz]);
       if (palmMats.length >= targetPalms) break;
     }
   }
   if (palmMats.length && palmParts.length) {
+    const { qMats } = partitionQuadrants(palmMats, null, bounds.center.x, bounds.center.z);
     for (const p of palmParts) {
-      const inst = mkInstanced(p.geometry, p.material, palmMats);
-      inst.castShadow = false;
-      inst.receiveShadow = true;
-      group.add(inst);
-      shadowCasters.push(inst);
+      if (p.material && p.material.isMeshStandardMaterial) {
+        p.material.envMapIntensity = Math.min(p.material.envMapIntensity ?? 0.42, 0.24);
+      }
+      for (let q = 0; q < 4; q++) {
+        if (!qMats[q].length) continue;
+        const inst = mkInstanced(p.geometry, p.material, qMats[q]);
+        inst.castShadow = false;
+        inst.receiveShadow = true;
+        inst.name = `coastal_palm_q${q}`;
+        inst.layers.enable(REFLECTION_LAYER);
+        group.add(inst);
+        shadowCasters.push(inst);
+      }
     }
   }
 
   // --- 2F. 2x Enlarged 3D Stacked Red/White Tire Walls INSIDE Guardrail (Exact Sync with vehiclePhysics.js!) ---
   // Outer radius = 0.76 + 0.34 = 1.10m (2.20m diameter, ~1.8x wider & 1.92m tall — chunky realistic FIA barrier!)
-  const tireStackGeo = mergeList([
-    new THREE.TorusGeometry(0.76, 0.34, 12, 22).rotateX(Math.PI * 0.5).translate(0, 0.34, 0),
-    new THREE.TorusGeometry(0.75, 0.33, 12, 22).rotateX(Math.PI * 0.5).translate(0.02, 0.96, -0.02),
-    new THREE.TorusGeometry(0.76, 0.34, 12, 22).rotateX(Math.PI * 0.5).translate(-0.02, 1.58, 0.01),
-  ]);
+  // Smooth-shaded indexed (7, 14) tori (-63% tris, 3x fewer vertex transforms, visually identical at 13m+ with normalMap)
+  const tireTori = [
+    new THREE.TorusGeometry(0.76, 0.34, 7, 14).rotateX(Math.PI * 0.5).translate(0, 0.34, 0),
+    new THREE.TorusGeometry(0.75, 0.33, 7, 14).rotateX(Math.PI * 0.5).translate(0.02, 0.96, -0.02),
+    new THREE.TorusGeometry(0.76, 0.34, 7, 14).rotateX(Math.PI * 0.5).translate(-0.02, 1.58, 0.01),
+  ];
+  const tireStackGeo = mergeGeometries(tireTori, false);
+  for (const g of tireTori) g.dispose();
   const tireMat = new THREE.MeshStandardMaterial({
     roughness: 0.88,
     metalness: 0.04,
     normalMap: textures.asphaltNormal || null,
     normalScale: new THREE.Vector2(1.15, 1.15),
   });
-  const tireMats = [];
-  const tireCols = [];
+  const tireClusters = [];
+  let curTireCluster = null;
   const redCol = new THREE.Color(0xc82818);
   const whtCol = new THREE.Color(0xd2cfc6);
 
@@ -1046,7 +1125,12 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     const outer = s.tireWallSide;
     if (!outer) {
       pairIdx = 0;
+      curTireCluster = null;
       continue;
+    }
+    if (!curTireCluster || curTireCluster.side !== outer) {
+      curTireCluster = { side: outer, mats: [], cols: [] };
+      tireClusters.push(curTireCluster);
     }
     // Space every 2nd sample (~4m) for large 2.20m-diameter tires so stacks sit snugly side-by-side without z-fighting
     // Wait: ds is ~2.03m, so every sample puts 2.20m tires slightly overlapping tightly like real bolted tire walls!
@@ -1062,15 +1146,17 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     dummy.rotation.set(0, rand() * Math.PI, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
-    tireMats.push(dummy.matrix.clone());
-    tireCols.push((Math.floor(pairIdx / 2) % 2 === 0 ? redCol : whtCol).clone());
+    curTireCluster.mats.push(dummy.matrix.clone());
+    curTireCluster.cols.push((Math.floor(pairIdx / 2) % 2 === 0 ? redCol : whtCol).clone());
     pairIdx++;
   }
-  if (tireMats.length) {
-    const tireInst = mkInstanced(tireStackGeo, tireMat, tireMats, tireCols);
+  for (let ci = 0; ci < tireClusters.length; ci++) {
+    const cl = tireClusters[ci];
+    if (!cl.mats.length) continue;
+    const tireInst = mkInstanced(tireStackGeo, tireMat, cl.mats, cl.cols);
     tireInst.receiveShadow = true;
     tireInst.castShadow = true;
-    tireInst.name = 'coastal_tire_walls';
+    tireInst.name = `coastal_tire_walls_${ci}`;
     group.add(tireInst);
   }
 
@@ -1097,21 +1183,22 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     normalScale: new THREE.Vector2(1.4, 1.4),
     roughness: 0.92,
     metalness: 0.02,
+    envMapIntensity: 0.24,
   });
   const boulderMats = [], boulderCols = [];
-  const targetBoulders = Math.max(70, Math.floor(180 * density));
-  for (let i = 0; i < sampleCount && boulderMats.length < targetBoulders; i += Math.max(6, Math.floor(sampleCount / (targetBoulders * 1.1)))) {
+  const targetBoulders = Math.max(45, Math.floor(95 * density));
+  for (let i = 0; i < sampleCount && boulderMats.length < targetBoulders; i += Math.max(10, Math.floor(sampleCount / (targetBoulders * 1.15)))) {
     const s = samples[i];
     for (const side of [-1, 1]) {
-      if (rand() > 0.62) continue;
-      const dist = wallOffset + 3.8 + rand() * 34;
+      if (rand() > 0.54) continue;
+      const dist = wallOffset + 4.2 + rand() * 34;
       const bx = s.pos.x + s.right.x * side * dist + (rand() - 0.5) * 5;
       const bz = s.pos.z + s.right.z * side * dist + (rand() - 0.5) * 5;
-      if (Math.abs(track.project({ x: bx, y: 0, z: bz }, -1).lateral) < wallOffset + 2.8) continue;
+      if (Math.abs(track.project({ x: bx, y: 0, z: bz }, -1).lateral) < wallOffset + 3.0) continue;
       if (isBlockedByProps(bx, bz, 0.8, 2.0, 5.5)) continue;
       const by = terrainHeight(bx, bz);
       if (by < seaLevel - 1.4) continue;
-      const sc = 0.7 + rand() * 2.4;
+      const sc = 0.75 + rand() * 2.3;
       dummy.position.set(bx, by - sc * 0.22, bz);
       dummy.rotation.set((rand() - 0.5) * 0.35, rand() * Math.PI * 2, (rand() - 0.5) * 0.35);
       dummy.scale.set(sc * (0.85 + rand() * 0.5), sc * (0.65 + rand() * 0.45), sc * (0.85 + rand() * 0.5));
@@ -1122,120 +1209,14 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     }
   }
   if (boulderMats.length) {
-    const bInst = mkInstanced(boulderGeo, boulderMat, boulderMats, boulderCols);
-    bInst.receiveShadow = true;
-    bInst.name = 'coastal_boulders';
-    group.add(bInst);
-  }
-
-  // True 3D Curved-Blade Coastal Wild Meadow Grass (linear RGB, slender arched blades, ZERO crossed flat X-cards!)
-  const buildCoastalBladePatchGeo = () => {
-    const blades = 32;
-    const pos = [], norm = [], col = [], idx = [];
-    const bRand = seededRand(8821);
-    const up = new THREE.Vector3();
-    for (let b = 0; b < blades; b++) {
-      const frac = (b + 0.5) / blades;
-      const rad = 0.95 * Math.sqrt(frac) * (0.76 + bRand() * 0.46);
-      const ang = b * 2.399963 + (bRand() - 0.5) * 0.42;
-      const bx = Math.cos(ang) * rad, bz = Math.sin(ang) * rad;
-      const yaw = bRand() * Math.PI * 2;
-      const sx = Math.cos(yaw), sz = Math.sin(yaw);
-      const fx = -sz, fz = sx;
-      const h = 0.18 + Math.pow(bRand(), 1.15) * 0.26;
-      const w0 = 0.014 + bRand() * 0.008;
-      const bend = (0.32 + bRand() * 0.36) * h;
-      const isGolden = bRand() < 0.26;
-      const base = pos.length / 3;
-      const mx = bx + fx * bend * 0.36, my = h * 0.54, mz = bz + fz * bend * 0.36;
-      const tx = bx + fx * bend, ty = h, tz = bz + fz * bend;
-      pos.push(
-        bx - sx * w0, -0.025, bz - sz * w0,
-        bx + sx * w0, -0.025, bz + sz * w0,
-        mx - sx * w0 * 0.52, my, mz - sz * w0 * 0.52,
-        mx + sx * w0 * 0.52, my, mz + sz * w0 * 0.52,
-        tx, ty, tz
-      );
-      up.set(fx * 0.24, 0.95, fz * 0.24).normalize();
-      for (let k = 0; k < 5; k++) norm.push(up.x, up.y, up.z);
-      // True LINEAR RGB matching the coastal olive & golden-straw meadow palette
-      const rCol = isGolden ? [0.068, 0.070, 0.025] : [0.048, 0.072, 0.021];
-      const mCol = isGolden ? [0.175, 0.162, 0.055] : [0.100, 0.152, 0.038];
-      const tCol = isGolden ? [0.310, 0.268, 0.100] : [0.195, 0.265, 0.066];
-      col.push(...rCol, ...rCol, ...mCol, ...mCol, ...tCol);
-      idx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2, base + 2, base + 3, base + 4);
+    const { qMats, qCols } = partitionQuadrants(boulderMats, boulderCols, bounds.center.x, bounds.center.z);
+    for (let q = 0; q < 4; q++) {
+      if (!qMats[q].length) continue;
+      const bInst = mkInstanced(boulderGeo, boulderMat, qMats[q], qCols[q]);
+      bInst.receiveShadow = true;
+      bInst.name = `coastal_boulders_q${q}`;
+      group.add(bInst);
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
-    g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-    g.setIndex(idx);
-    return g;
-  };
-  const coastalBladeGeo = buildCoastalBladePatchGeo();
-  const coastalBladeMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    vertexColors: true,
-    side: THREE.DoubleSide,
-    roughness: 0.82,
-    metalness: 0.0,
-    envMapIntensity: 0.22,
-  });
-  coastalBladeMat.customProgramCacheKey = () => 'apex_coastal_3d_blades_v3';
-  coastalBladeMat.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = oceanUniforms.uTime;
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nuniform float uTime;')
-      .replace(
-        '#include <begin_vertex>',
-        `#include <begin_vertex>
-#ifdef USE_INSTANCING
-  vec3 cBladeWp = ( modelMatrix * instanceMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).xyz;
-#else
-  vec3 cBladeWp = ( modelMatrix * vec4( 0.0, 0.0, 0.0, 1.0 ) ).xyz;
-#endif
-  float cFade = 1.0 - smoothstep( 52.0, 88.0, length( cameraPosition - cBladeWp ) );
-  float cTip = clamp( transformed.y / 0.42, 0.0, 1.0 );
-  float cWind = sin( uTime * 2.0 + cBladeWp.x * 0.13 + cBladeWp.z * 0.11 ) * 0.095
-              + sin( uTime * 3.5 + cBladeWp.x * 0.31 - cBladeWp.z * 0.23 ) * 0.032;
-  transformed.x += cWind * cTip * cTip;
-  transformed.z += cWind * 0.65 * cTip * cTip;
-  transformed.y *= cFade;`
-      );
-    shader.fragmentShader = shader.fragmentShader.replace(
-      '#include <normal_fragment_begin>',
-      '#include <normal_fragment_begin>\nnormal = normalize( vNormal );'
-    );
-  };
-  const tuftMats = [], tuftCols = [];
-  const targetTufts = Math.max(520, Math.floor(1800 * density));
-  for (let i = 0; i < sampleCount && tuftMats.length < targetTufts; i += Math.max(1, Math.floor(sampleCount / (targetTufts * 0.72)))) {
-    const s = samples[i];
-    for (const side of [-1, 1]) {
-      if (rand() > 0.84) continue;
-      const dist = wallOffset + 1.0 + Math.pow(rand(), 1.25) * 16.0;
-      const gx = s.pos.x + s.right.x * side * dist + (rand() - 0.5) * 2.2;
-      const gz = s.pos.z + s.right.z * side * dist + (rand() - 0.5) * 2.2;
-      const gLat = Math.abs(track.project({ x: gx, y: 0, z: gz }, i).lateral);
-      if (gLat < wallOffset + 0.90) continue;
-      if (isBlockedByProps(gx, gz, 0.6, 1.5, 4.0)) continue;
-      const gy = terrainHeight(gx, gz);
-      if (gy < seaLevel + 0.75) continue;
-      const sc = 0.85 + rand() * 0.75;
-      dummy.position.set(gx, gy - 0.02, gz);
-      dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-      dummy.scale.set(sc * (0.9 + rand() * 0.3), sc * (0.8 + rand() * 0.4), sc * (0.9 + rand() * 0.3));
-      dummy.updateMatrix();
-      tuftMats.push(dummy.matrix.clone());
-      const w = rand();
-      tuftCols.push(color.setRGB(0.86 + w * 0.24, 0.88 + w * 0.20, 0.84 + w * 0.18).clone());
-    }
-  }
-  if (tuftMats.length) {
-    const tInst = mkInstanced(coastalBladeGeo, coastalBladeMat, tuftMats, tuftCols);
-    tInst.receiveShadow = true;
-    tInst.name = 'coastal_wild_grass';
-    group.add(tInst);
   }
 
   // --- 2G. 10 Unmanned Autonomous Solar Timing / Electronic Flag Pylons (timing_tower.glb) ---
@@ -1298,5 +1279,12 @@ export function buildCoastalEnvironment(track, textures, density, isNight, isBlo
     updateBoats(elapsed);
   }
 
-  return { group, setNightMode, syncEnvironment, update };
+  return {
+    group,
+    setNightMode,
+    syncEnvironment,
+    update,
+    dynamicNodes: [beamGroup, ...yachtInsts, ...sailInsts],
+  };
 }
+

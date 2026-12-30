@@ -113,56 +113,92 @@ function generateAsphalt(aniso, reg) {
 }
 
 function generateCurb(aniso, reg) {
-  const W = 1024, H = 256, rng = createRng(991);
-  const [c, ctx] = mkCanvas(W, H), img = ctx.createImageData(W, H), d = img.data, h = new Float32Array(W * H);
-  for (let y = 0; y < H; y++) {
-    const v = y / H;
+  // Square 512x512 DataTexture (RGBAFormat / UnsignedByteType) bypasses Android mobile GPU
+  // non-square CanvasTexture sampling bugs that caused solid-blue curb_surface rendering.
+  const S = 512, BLOCKS = 4, BLOCK_W = S / BLOCKS, mask = S - 1, rng = createRng(991);
+  const colorData = new Uint8Array(S * S * 4);
+  const normalData = new Uint8Array(S * S * 4);
+  const h = new Float32Array(S * S);
+
+  for (let y = 0; y < S; y++) {
+    const v = y / S;
     const isApron = v < 0.12 || v > 0.88;
     const dirt = isApron ? 0.68 : 1.0;
     const ridge = Math.sin(clamp01((v - 0.08) / 0.84) * Math.PI);
-    for (let x = 0; x < W; x++) {
-      const blk = (x / 128) | 0, lx = (x % 128) / 128;
+    const rowOff = y * S;
+    for (let x = 0; x < S; x++) {
+      const blk = (x / BLOCK_W) | 0, lx = (x % BLOCK_W) / BLOCK_W;
       // Molded FIA serrated curb ribs (4 ribs per block) + recessed concrete mortar joints
       const seam = (lx < 0.032 || lx > 0.968) ? 0.36 : 1.0;
       const flute = (!isApron && seam > 0.5) ? (0.5 + 0.5 * Math.sin(lx * Math.PI * 8.0)) : 0.0;
-      const red = blk % 2 === 0, grit = (rng() - 0.5) * 14, p = (y * W + x) * 4;
-      const scuffWave = Math.sin(x * 0.028 + y * 0.06) * Math.sin(x * 0.010 - y * 0.03) + Math.sin(x * 0.055 - y * 0.045) * 0.45;
+      const red = blk % 2 === 0, grit = (rng() - 0.5) * 14, idx = rowOff + x, p = idx * 4;
+      const ax = (x / S) * Math.PI * 2.0;
+      const scuffWave = Math.sin(ax * 2.0 + v * 15.0) * Math.sin(ax - v * 7.5)
+        + Math.sin(ax * 4.0 - v * 11.5) * 0.45;
       const scuff = (v > 0.16 && v < 0.84 && scuffWave > 0.18) ? clamp01((scuffWave - 0.18) * 0.58) : 0;
       const chip = ((v < 0.18 || v > 0.82 || lx < 0.08 || lx > 0.92) && rng() < 0.22) ? 0.56 : 0;
-      const wear = 1.0 - scuff * 0.72;
-      const concR = 132 + grit, concG = 128 + grit, concB = 120 + grit;
+      const wear = 1.0 - scuff * 0.48;
+      const concR = 136 + grit, concG = 132 + grit, concB = 124 + grit;
       let baseR, baseG, baseB;
       if (isApron) {
         baseR = concR * 0.86; baseG = concG * 0.86; baseB = concB * 0.84;
       } else {
-        const ribAO = 0.90 + 0.10 * flute;
-        baseR = (red ? 186 : 206) * dirt * seam * wear * ribAO + scuff * 34;
-        baseG = (red ? 34 : 202) * dirt * seam * wear * ribAO + scuff * 32;
-        baseB = (red ? 26 : 192) * dirt * seam * wear * ribAO + scuff * 30;
+        const ribAO = 0.91 + 0.09 * flute;
+        baseR = (red ? 198 : 216) * dirt * seam * wear * ribAO + scuff * 28;
+        baseG = (red ? 32 : 212) * dirt * seam * wear * ribAO + scuff * 26;
+        baseB = (red ? 24 : 204) * dirt * seam * wear * ribAO + scuff * 24;
         baseR = baseR * (1 - chip) + concR * chip;
         baseG = baseG * (1 - chip) + concG * chip;
         baseB = baseB * (1 - chip) + concB * chip;
       }
-      d[p] = clampB(baseR + grit * 1.15);
-      d[p + 1] = clampB(baseG + grit * 1.15);
-      d[p + 2] = clampB(baseB + grit * 1.15); d[p + 3] = 255;
-      h[y * W + x] = seam * (0.34 + 0.46 * ridge + 0.20 * flute) - chip * 0.14 + (rng() - 0.5) * 0.06;
+      colorData[p] = clampB(baseR + grit * 1.15);
+      colorData[p + 1] = clampB(baseG + grit * 1.15);
+      colorData[p + 2] = clampB(baseB + grit * 1.15);
+      colorData[p + 3] = 255;
+      h[idx] = seam * (0.34 + 0.46 * ridge + 0.20 * flute) - chip * 0.14 + (rng() - 0.5) * 0.06;
     }
   }
-  ctx.putImageData(img, 0, 0);
-  return { curbColor: toTex(c, reg, aniso), curbNormal: toTex(heightToNormal(h, W, H, 4.4), reg, aniso, { srgb: false }) };
-}
 
-function generateSurface(aniso, reg, seed, fn) {
-  const S = 512, rng = createRng(seed);
-  const n1 = tileNoise(S, [[8, 0.5], [16, 0.3], [32, 0.2]], seed + 7);
-  const n2 = tileNoise(S, [[64, 0.6], [128, 0.4]], seed + 19);
-  const [c, ctx] = mkCanvas(S, S), img = ctx.createImageData(S, S), d = img.data;
-  for (let i = 0; i < S * S; i++) {
-    const [r, g, b] = fn(n1[i], n2[i], rng()), p = i * 4;
-    d[p] = clampB(r); d[p + 1] = clampB(g); d[p + 2] = clampB(b); d[p + 3] = 255;
+  for (let y = 0; y < S; y++) {
+    const y0 = (y > 0 ? y - 1 : 0) * S;
+    const ym = y * S;
+    const y1 = (y < S - 1 ? y + 1 : S - 1) * S;
+    for (let x = 0; x < S; x++) {
+      const dx = (h[ym + ((x - 1) & mask)] - h[ym + ((x + 1) & mask)]) * 4.4;
+      const dy = (h[y0 + x] - h[y1 + x]) * 8.0;
+      const inv = 1 / Math.sqrt(dx * dx + dy * dy + 1);
+      const p = (ym + x) * 4;
+      normalData[p] = clampB((dx * inv * 0.5 + 0.5) * 255);
+      normalData[p + 1] = clampB((dy * inv * 0.5 + 0.5) * 255);
+      normalData[p + 2] = clampB((inv * 0.5 + 0.5) * 255);
+      normalData[p + 3] = 255;
+    }
   }
-  ctx.putImageData(img, 0, 0); return toTex(c, reg, aniso);
+
+  const curbColor = new THREE.DataTexture(colorData, S, S, THREE.RGBAFormat, THREE.UnsignedByteType);
+  curbColor.colorSpace = THREE.SRGBColorSpace;
+  curbColor.wrapS = THREE.RepeatWrapping;
+  curbColor.wrapT = THREE.RepeatWrapping;
+  curbColor.anisotropy = aniso;
+  curbColor.generateMipmaps = true;
+  curbColor.minFilter = THREE.LinearMipmapLinearFilter;
+  curbColor.magFilter = THREE.LinearFilter;
+  curbColor.flipY = false;
+  curbColor.needsUpdate = true;
+
+  const curbNormal = new THREE.DataTexture(normalData, S, S, THREE.RGBAFormat, THREE.UnsignedByteType);
+  curbNormal.colorSpace = THREE.NoColorSpace;
+  curbNormal.wrapS = THREE.RepeatWrapping;
+  curbNormal.wrapT = THREE.RepeatWrapping;
+  curbNormal.anisotropy = aniso;
+  curbNormal.generateMipmaps = true;
+  curbNormal.minFilter = THREE.LinearMipmapLinearFilter;
+  curbNormal.magFilter = THREE.LinearFilter;
+  curbNormal.flipY = false;
+  curbNormal.needsUpdate = true;
+
+  reg.push(curbColor, curbNormal);
+  return { curbColor, curbNormal };
 }
 
 function generateGrass(aniso, reg) {
@@ -233,24 +269,24 @@ function generateGravel(aniso, reg) {
 function generateBarrier(aniso, reg) {
   const W = 512, H = 256, rng = createRng(612);
   const [c, ctx] = mkCanvas(W, H), g = ctx.createLinearGradient(0, 0, 0, H);
-  // Realistic weathered galvanized W-beam Armco steel (NO blocky vertical tile bars!)
-  g.addColorStop(0.00, '#8d949c'); g.addColorStop(0.18, '#c2c8ce'); g.addColorStop(0.36, '#7a818a');
-  g.addColorStop(0.52, '#b6bcc4'); g.addColorStop(0.74, '#6e757e'); g.addColorStop(1.00, '#585e66');
+  // Realistic weathered galvanized W-beam Armco steel (neutral-warm zinc tones, zero blue cast!)
+  g.addColorStop(0.00, '#a09e98'); g.addColorStop(0.18, '#c8c6c0'); g.addColorStop(0.36, '#8f8d88');
+  g.addColorStop(0.52, '#bebcb6'); g.addColorStop(0.74, '#82807a'); g.addColorStop(1.00, '#6e6c67');
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
   // Subtle horizontal brushed zinc grain & rubber scuff marks
   for (let i = 0; i < 420; i++) {
     const y = rng() * H, x = rng() * W, len = 18 + rng() * 90;
-    ctx.fillStyle = rng() < 0.5 ? 'rgba(255,255,255,0.045)' : 'rgba(25,28,32,0.055)';
+    ctx.fillStyle = rng() < 0.5 ? 'rgba(255,252,246,0.045)' : 'rgba(32,30,28,0.050)';
     ctx.fillRect(x, y, len, 1 + rng() * 2.5);
   }
-  // Subtle motorsport top safety reflector strip + faint bolted lap joints every 256px
+  // Crisp motorsport top safety reflector strip + bolted lap joints every 256px
   for (let x = 0; x < W; x += 128) {
-    ctx.fillStyle = (x / 128) % 2 === 0 ? 'rgba(205,48,34,0.84)' : 'rgba(226,222,214,0.82)';
-    ctx.fillRect(x + 2, 16, 124, 16);
+    ctx.fillStyle = (x / 128) % 2 === 0 ? 'rgba(212,44,30,0.92)' : 'rgba(236,232,224,0.92)';
+    ctx.fillRect(x + 2, 16, 124, 18);
   }
   for (let x = 0; x < W; x += 256) {
-    ctx.fillStyle = 'rgba(22,26,30,0.28)'; ctx.fillRect(x, 0, 2, H);
-    ctx.fillStyle = 'rgba(40,45,50,0.45)';
+    ctx.fillStyle = 'rgba(28,26,24,0.28)'; ctx.fillRect(x, 0, 2, H);
+    ctx.fillStyle = 'rgba(46,44,42,0.45)';
     ctx.fillRect(x + 6, 72, 4, 4); ctx.fillRect(x + 6, 168, 4, 4);
   }
   const h = new Float32Array(W * H);
@@ -348,81 +384,12 @@ function generateSkid(aniso, reg) {
   ctx.putImageData(img, 0, 0); return toTex(c, reg, aniso, { srgb: false, clamp: true });
 }
 
-function generateAoShadow(aniso, reg) {
-  const [c, ctx] = mkCanvas(128, 128), g = ctx.createRadialGradient(64, 64, 6, 64, 64, 60);
-  g.addColorStop(0, 'rgba(8,10,14,0.78)'); g.addColorStop(1, 'rgba(8,10,14,0)');
-  ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
-  return toTex(c, reg, aniso, { srgb: false, clamp: true });
-}
-
-function generateFoliage(aniso, reg) {
-  const S = 512, rng = createRng(1337);
-  const [cFol, ctx] = mkCanvas(S, S);
-  ctx.clearRect(0, 0, S, S);
-  // 4 slender woody twigs fanning from lower cluster base
-  ctx.strokeStyle = '#3a2b1f'; ctx.lineCap = 'round';
-  const twigs = [
-    [[256, 420], [210, 320], [165, 225]],
-    [[256, 420], [248, 300], [240, 175]],
-    [[256, 420], [285, 310], [325, 195]],
-    [[256, 420], [308, 345], [368, 265]],
-  ];
-  for (const [p0, p1, p2] of twigs) {
-    ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.quadraticCurveTo(p1[0], p1[1], p2[0], p2[1]); ctx.stroke();
-  }
-  const drawLeaf = (x, y, rx, ry, ang, col, rib) => {
-    ctx.save(); ctx.translate(x, y); ctx.rotate(ang);
-    ctx.fillStyle = col;
-    ctx.beginPath();
-    ctx.moveTo(0, -ry);
-    ctx.bezierCurveTo(rx * 1.15, -ry * 0.4, rx * 1.05, ry * 0.55, 0, ry);
-    ctx.bezierCurveTo(-rx * 1.05, ry * 0.55, -rx * 1.15, -ry * 0.4, 0, -ry);
-    ctx.closePath(); ctx.fill();
-    if (rib) {
-      ctx.strokeStyle = rib; ctx.lineWidth = 1.1;
-      ctx.beginPath(); ctx.moveTo(0, ry * 0.72); ctx.lineTo(0, -ry * 0.65); ctx.stroke();
-    }
-    ctx.restore();
-  };
-  const placeInBlob = (radBias, yShift, maxRad) => {
-    for (let t = 0; t < 8; t++) {
-      const a = rng() * Math.PI * 2;
-      const r = Math.pow(rng(), radBias) * maxRad;
-      const lx = 256 + Math.cos(a) * r * 1.08 + (Math.sin(a * 3) * 14);
-      const ly = 250 + yShift + Math.sin(a) * r * 0.94;
-      if (lx > 42 && lx < S - 42 && ly > 42 && ly < S - 42) return [lx, ly, a];
-    }
-    return [256 + (rng() - 0.5) * 180, 250 + (rng() - 0.5) * 180, rng() * Math.PI * 2];
-  };
-  const backCols = ['#243d1f', '#2c4924', '#315129'];
-  const midCols = ['#3e6330', '#4b7338', '#567e3d'];
-  const topCols = ['#6f9444', '#82a54e', '#92b058'];
-  ctx.globalAlpha = 1.0;
-  for (let i = 0; i < 110; i++) {
-    const [x, y, a] = placeInBlob(0.75, 16, 178);
-    drawLeaf(x, y, 14 + rng() * 11, 22 + rng() * 14, a + Math.PI * 0.5 + (rng() - 0.5) * 1.2, backCols[(rng() * 3) | 0], null);
-  }
-  for (let i = 0; i < 135; i++) {
-    const [x, y, a] = placeInBlob(0.55, 0, 192);
-    const rx = 12 + rng() * 10, ry = 19 + rng() * 13;
-    drawLeaf(x, y, rx, ry, a + Math.PI * 0.5 + (rng() - 0.5) * 1.4, midCols[(rng() * 3) | 0], ry > 26 ? 'rgba(130,166,78,0.45)' : null);
-  }
-  for (let i = 0; i < 85; i++) {
-    const [x, y, a] = placeInBlob(0.42, -38, 172);
-    const ty = Math.min(y, 290);
-    drawLeaf(x, ty, 10 + rng() * 9, 16 + rng() * 11, a + Math.PI * 0.5 + (rng() - 0.5) * 1.4, topCols[(rng() * 3) | 0], null);
-  }
-  // Mipmap edge-bleed pass: fill transparent texels with foliage green RGB (alpha stays 0)
-  const fImg = ctx.getImageData(0, 0, S, S), fd = fImg.data;
-  for (let i = 0; i < fd.length; i += 4) {
-    if (fd[i + 3] < 16) { fd[i] = 68; fd[i + 1] = 98; fd[i + 2] = 46; fd[i + 3] = 0; }
-  }
-  ctx.putImageData(fImg, 0, 0);
-
-  // Seamless warm oak/pine bark (256x256, vertically streaked)
+function generateBark(aniso, reg) {
+  // Seamless warm oak/pine bark (256x256, vertically streaked) + matching furrow normal map
   const B = 256, bRng = createRng(711);
   const bNoise = tileNoise(B, [[8, 0.4], [16, 0.35], [32, 0.25]], 711);
   const [cBark, bCtx] = mkCanvas(B, B), bImg = bCtx.createImageData(B, B), bd = bImg.data;
+  const bH = new Float32Array(B * B);
   for (let y = 0; y < B; y++) {
     const sy = ((y >> 2) & (B - 1)) * B;
     for (let x = 0; x < B; x++) {
@@ -430,7 +397,8 @@ function generateFoliage(aniso, reg) {
       const fissure = Math.abs(Math.sin(x * 0.26 + n * 5.2)) < 0.14 ? 0.52 : 1.0;
       const speck = (bRng() - 0.5) * 10;
       const base = (0.65 + n * 0.65) * fissure;
-      const p = (y * B + x) * 4;
+      const idx = y * B + x, p = idx * 4;
+      bH[idx] = base;
       bd[p] = clampB(96 * base + speck);
       bd[p + 1] = clampB(76 * base + speck * 0.8);
       bd[p + 2] = clampB(58 * base + speck * 0.6);
@@ -439,77 +407,9 @@ function generateFoliage(aniso, reg) {
   }
   bCtx.putImageData(bImg, 0, 0);
   return {
-    foliageColor: toTex(cFol, reg, aniso, { srgb: true, clamp: true }),
     barkColor: toTex(cBark, reg, aniso, { srgb: true }),
+    barkNormal: toTex(heightToNormal(bH, B, B, 2.8), reg, aniso, { srgb: false }),
   };
-}
-
-function generateGrassTuft(aniso, reg) {
-  const S = 512, rng = createRng(2468);
-  const [c, ctx] = mkCanvas(S, S);
-  ctx.clearRect(0, 0, S, S);
-  // Forza Horizon-grade fine botanical meadow blades: lush olive roots -> sunlit lime-gold tips + dry straw stalks
-  const layers = [
-    [46, [['#46582a', '#647939'], ['#4c602e', '#6d823e'], ['#526632', '#748942']], 6.2, 0.34, 0.68, false],
-    [46, [['#556a33', '#7d9247'], ['#5d7337', '#879b4d'], ['#62783b', '#8fa252']], 4.8, 0.50, 0.84, false],
-    [24, [['#697c3e', '#97a656'], ['#728442', '#a2ae5c'], ['#7a8745', '#b0b363']], 3.6, 0.62, 0.93, false],
-    [18, [['#7d7843', '#b8ab64'], ['#888048', '#c4b66e']], 2.8, 0.68, 0.96, true],
-  ];
-  for (const [cnt, pairs, wBase, hMin, hMax, hasSeed] of layers) {
-    for (let i = 0; i < cnt; i++) {
-      const u = (i + 0.15 + rng() * 0.70) / cnt;
-      const bx = 14 + u * (S - 28) + (rng() - 0.5) * 18;
-      const by = S - 2;
-      const lean = (u - 0.5) * 135 + (rng() - 0.5) * 76;
-      const edgeTaper = 1.0 - Math.pow(Math.abs(u - 0.5) * 1.85, 2.0) * 0.22;
-      const bh = S * (hMin + rng() * (hMax - hMin)) * edgeTaper;
-      const tx = Math.max(10, Math.min(S - 10, bx + lean));
-      const ty = Math.max(12, by - bh);
-      const cx = bx + lean * 0.38;
-      const cy = by - bh * 0.58;
-      const hw = wBase * (0.76 + rng() * 0.42);
-      const [cBot, cTop] = pairs[(rng() * pairs.length) | 0];
-      const grad = ctx.createLinearGradient(bx, by, tx, ty);
-      grad.addColorStop(0.0, cBot);
-      grad.addColorStop(0.62, cTop);
-      grad.addColorStop(1.0, cTop);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.moveTo(bx - hw, by);
-      ctx.quadraticCurveTo(cx - hw * 0.38, cy, tx, ty);
-      ctx.quadraticCurveTo(cx + hw * 0.38, cy, bx + hw, by);
-      ctx.closePath();
-      ctx.fill();
-      if (hasSeed && rng() > 0.35) {
-        ctx.fillStyle = '#c8ba72';
-        for (let k = 0; k < 3; k++) {
-          const st = 0.78 + k * 0.08;
-          const sx = (1 - st) * (1 - st) * bx + 2 * (1 - st) * st * cx + st * st * tx;
-          const sy = (1 - st) * (1 - st) * by + 2 * (1 - st) * st * cy + st * st * ty;
-          ctx.beginPath();
-          ctx.ellipse(sx + (k % 2 ? 3.2 : -3.2), sy, 3.8, 1.9, (k % 2 ? 0.4 : -0.4), 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
-  }
-  // Gentle terrain-blending root AO + olive mipmap RGB bleed on transparent texels (zero dark halo!)
-  const img = ctx.getImageData(0, 0, S, S), d = img.data;
-  for (let y = 0; y < S; y++) {
-    const rootShade = 0.74 + 0.30 * Math.min(1, (S - 1 - y) / 140);
-    for (let x = 0; x < S; x++) {
-      const p = (y * S + x) * 4;
-      if (d[p + 3] < 24) {
-        d[p] = 104; d[p + 1] = 122; d[p + 2] = 62; d[p + 3] = 0;
-      } else {
-        d[p] = clampB(d[p] * rootShade);
-        d[p + 1] = clampB(d[p + 1] * rootShade);
-        d[p + 2] = clampB(d[p + 2] * rootShade);
-      }
-    }
-  }
-  ctx.putImageData(img, 0, 0);
-  return { grassTuftColor: toTex(c, reg, aniso, { srgb: true, clamp: true }) };
 }
 
 const PBR_SURFACE_MANIFEST = [
@@ -587,19 +487,17 @@ export function createTextures(maxAnisotropy = 16) {
     ...generateAsphalt(aniso, reg),
     ...generateCurb(aniso, reg),
     ...generateBuildings(aniso, reg),
-    ...generateFoliage(aniso, reg),
-    ...generateGrassTuft(aniso, reg),
+    ...generateBark(aniso, reg),
     ...generateGrass(aniso, reg),
     ...generateGravel(aniso, reg),
     ...generateBarrier(aniso, reg),
-    tireWallColor: generateSurface(aniso, reg, 909, (a, b) => { const v = 24 + (a - 0.5) * 12 + (b - 0.5) * 10; return [v, v, v * 1.05]; }),
     startFinishColor: generateStartFinish(aniso, reg),
     gridBoxColor: generateGridBox(aniso, reg),
     sponsorTextures: generateSponsors(aniso, reg),
     chevronColor: generateChevron(aniso, reg),
     brakeBoardTextures: generateBrakeBoards(aniso, reg),
     skidTexture: generateSkid(aniso, reg),
-    aoShadowFallback: generateAoShadow(aniso, reg),
     dispose() { for (const t of reg) t.dispose(); reg.length = 0; },
   };
 }
+

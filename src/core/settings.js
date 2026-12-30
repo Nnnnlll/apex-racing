@@ -63,7 +63,7 @@ export function clampTouchLayout(raw = {}) {
 
 export const FPS_OPTIONS = [30, 60, 90, 120];
 const clampSteerSens = (v) => round2(clamp(Number.isFinite(Number(v)) ? Number(v) : 1.0, 0.6, 1.6));
-const clampFps = (v) => { const n = Number(v); return FPS_OPTIONS.includes(n) ? n : 60; };
+const clampFps = (v) => { const n = Number(v); return FPS_OPTIONS.includes(n) ? n : 120; };
 const QUALITY_KEYS = ['auto', 'low', 'medium', 'high', 'ultra'];
 const clampQuality = (v) => (QUALITY_KEYS.includes(v) ? v : 'auto');
 
@@ -108,7 +108,8 @@ export function detectQualityTier(gpuRenderer = '', isSoftware = false, isCoarse
 
 export const DEFAULT_SETTINGS = {
   quality: 'auto',
-  maxFps: 60,
+  maxFps: 120,
+  maxFpsVersion: 2,
   showFps: true,
   showFpsVersion: 2,
   aiDifficulty: 'pro',
@@ -162,7 +163,8 @@ class SettingsStore {
           ...clone(DEFAULT_SETTINGS),
           ...parsed,
           quality: clampQuality(parsed.quality),
-          maxFps: clampFps(parsed.maxFps),
+          maxFps: parsed.maxFpsVersion >= 2 ? clampFps(parsed.maxFps) : 120,
+          maxFpsVersion: 2,
           showFps: parsed.showFpsVersion >= 2 ? Boolean(parsed.showFps) : true,
           showFpsVersion: 2,
           touchSteerSensitivity: clampSteerSens(parsed.touchSteerSensitivity),
@@ -188,10 +190,13 @@ class SettingsStore {
   }
 
   update(patch) {
-    const { assists, touchLayout, touchSteerSensitivity, quality, maxFps, showFps, showFpsVersion, ...rest } = patch;
+    const { assists, touchLayout, touchSteerSensitivity, quality, maxFps, maxFpsVersion, showFps, showFpsVersion, ...rest } = patch;
     Object.assign(this.data, rest);
     if (quality !== undefined) this.data.quality = clampQuality(quality);
-    if (maxFps !== undefined) this.data.maxFps = clampFps(maxFps);
+    if (maxFps !== undefined) {
+      this.data.maxFps = clampFps(maxFps);
+      this.data.maxFpsVersion = 2;
+    }
     if (showFps !== undefined) {
       this.data.showFps = Boolean(showFps);
       this.data.showFpsVersion = 2;

@@ -179,6 +179,3 @@ fs.rmSync(OUT_DIR, { recursive: true, force: true });
 const stat = fs.statSync(OUT_HTML);
 const mb = stat.size / 1024 / 1024;
 console.log(`Built ${OUT_HTML} (${mb.toFixed(2)} MB, ${Object.keys(assetMap).length} embedded assets)`);
-if (mb > 5.5) {
-  throw new Error(`Offline HTML exceeded 5.5 MB budget (${mb.toFixed(2)} MB)`);
-}

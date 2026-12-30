@@ -6,11 +6,20 @@ export function formatTime(sec) {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
 }
 
+function compareRacers(a, b) {
+  if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
+  if (a.eliminated) return (b.finishTime || 0) - (a.finishTime || 0);
+  if (a.finished && b.finished) return a.finishTime - b.finishTime;
+  return a.finished ? -1 : b.finished ? 1 : b.progress - a.progress;
+}
+
 export class RaceManager {
   constructor(track, mode = 'gp', totalLaps = 3) {
     this.track = track; this.mode = mode;
     this.totalLaps = mode === 'free' ? 999 : mode === 'elimination' ? 99 : totalLaps;
-    this.racers = []; this.bestGhostFrames = null; this.savedBestLap = null;
+    this.racers = []; this._sorted = []; this._playerRacer = null;
+    this._ghostOut = { pos: [0, 0, 0], quat: [0, 0, 0, 1] };
+    this.bestGhostFrames = null; this.savedBestLap = null;
     this.playerCarId = 'rosso_gt'; this.recordRate = 1 / 30;
     this._resetState();
   }
@@ -23,6 +32,7 @@ export class RaceManager {
     this.countdownTimer = 0; this.goDelay = 0.65 + Math.random() * 0.55;
     this.litLights = 0; this.goFlashTimer = 0; this.falseStart = false;
     this._earlyThrottleTime = 0; this._launchHoldTime = 0;
+    this._lastLightLit = -1; this._lastLightGreen = false;
     this.raceTime = 0; this.elimTimer = 30.0;
     this.score = 0; this.combo = 1; this.comboTimer = 0; this.callout = null;
     this.results = []; this.wrongWayTimer = 0; this.showWrongWay = false; this.bestLapBannerTimer = 0;
@@ -40,7 +50,17 @@ export class RaceManager {
       sectorTimes: [null, null, null], sectorStart: 0,
       finished: false, finishTime: null, eliminated: false, place: i + 1, deltaBest: 0,
     }));
+    this._sorted = this.racers.slice();
+    this._playerRacer = this.racers.find((r) => r.isPlayer) || this.racers[0] || null;
     this._loadBest(); this._resetState();
+  }
+
+  _syncStartLights(scenery, lit, isGreen) {
+    if (!scenery?.setStartLights) return;
+    if (this._lastLightLit === lit && this._lastLightGreen === isGreen) return;
+    this._lastLightLit = lit;
+    this._lastLightGreen = isGreen;
+    scenery.setStartLights(lit, isGreen);
   }
 
   _storageKey(p) { return `${p}${this.track.def.id}_${this.playerCarId}`; }
@@ -96,8 +116,8 @@ export class RaceManager {
       else if (playerThrottle <= 0.1) this._launchHoldTime = 0;
       if (this.countdownTimer >= allLitAt + this.goDelay) {
         this.phase = 'racing'; this.litLights = 0; this.goFlashTimer = 1.6;
-        audio?.playCountdownBeep?.(true); scenery?.setStartLights?.(0, true);
-        for (const r of this.racers) { r.lapStartTime = 0; r.sectorStart = 0; }
+        audio?.playCountdownBeep?.(true); this._syncStartLights(scenery, 0, true);
+        for (let i = 0; i < this.racers.length; i++) { this.racers[i].lapStartTime = 0; this.racers[i].sectorStart = 0; }
         const p = this.getPlayerRacer();
         const analogPerfect = playerThrottle >= 0.15 && playerThrottle <= 0.98;
         const digitalPerfect = playerThrottle > 0.5 && this._launchHoldTime >= 0.05 && this._launchHoldTime <= 1.65;
@@ -105,15 +125,17 @@ export class RaceManager {
           if (p.car) p.car.ers = Math.min(1, (p.car.ers || 0) + 0.30);
           this._awardBonus(300, '完美起步 +300', 'cyan', audio, true);
         }
-      } else scenery?.setStartLights?.(this.litLights, false);
+      } else this._syncStartLights(scenery, this.litLights, false);
       return;
     }
 
-    if (this.goFlashTimer <= 0) scenery?.setStartLights?.(0, false);
+    if (this.goFlashTimer <= 0) this._syncStartLights(scenery, 0, false);
     if (this.phase === 'racing' || this.phase === 'finished') this.raceTime += dt;
 
     const L = this.track.totalLength, s1 = L / 3, s2 = (L * 2) / 3;
-    for (const r of this.racers) {
+    const racers = this.racers, nRacers = racers.length;
+    for (let i = 0; i < nRacers; i++) {
+      const r = racers[i];
       const proj = r.car.lastValidProj || this.track.project(r.car.pos, r.car.trackHint), s = proj.s;
       r.currentLapTime = this.raceTime - r.lapStartTime;
       const curSec = s < s1 ? 0 : s < s2 ? 1 : 2;
@@ -158,13 +180,13 @@ export class RaceManager {
       }
     }
 
-    const sorted = this.racers.slice().sort((a, b) => {
-      if (a.eliminated !== b.eliminated) return a.eliminated ? 1 : -1;
-      if (a.eliminated) return (b.finishTime || 0) - (a.finishTime || 0);
-      if (a.finished && b.finished) return a.finishTime - b.finishTime;
-      return a.finished ? -1 : b.finished ? 1 : b.progress - a.progress;
-    });
-    sorted.forEach((r, i) => { r.place = i + 1; });
+    const sorted = this._sorted;
+    if (sorted.length !== nRacers) {
+      sorted.length = nRacers;
+      for (let i = 0; i < nRacers; i++) sorted[i] = racers[i];
+    }
+    sorted.sort(compareRacers);
+    for (let i = 0; i < nRacers; i++) sorted[i].place = i + 1;
 
     const player = this.getPlayerRacer();
     if (player && this.phase === 'racing' && !player.eliminated) {
@@ -176,17 +198,18 @@ export class RaceManager {
     }
 
     if (this.mode === 'elimination' && this.phase === 'racing') {
-      const active = sorted.filter((r) => !r.eliminated);
-      if (active.length <= 1) {
-        if (active[0]) { active[0].finished = true; active[0].finishTime = this.raceTime; }
+      let activeCount = 0;
+      while (activeCount < nRacers && !sorted[activeCount].eliminated) activeCount++;
+      if (activeCount <= 1) {
+        if (activeCount === 1) { sorted[0].finished = true; sorted[0].finishTime = this.raceTime; }
         this.phase = 'finished'; this._buildResults();
       } else if ((this.elimTimer -= dt) <= 0) {
-        const victim = active[active.length - 1];
+        const victim = sorted[activeCount - 1];
         victim.eliminated = true; victim.finishTime = this.raceTime;
         this._triggerCallout(`淘汰：${victim.name}`, 'danger', 2.4, audio, 'danger');
         this.elimTimer = 26.0;
-        if (victim.isPlayer || active.length - 1 <= 1) {
-          if (!victim.isPlayer && active[0]) { active[0].finished = true; active[0].finishTime = this.raceTime; }
+        if (victim.isPlayer || activeCount - 1 <= 1) {
+          if (!victim.isPlayer && activeCount > 0) { sorted[0].finished = true; sorted[0].finishTime = this.raceTime; }
           this.phase = 'finished'; this._buildResults();
         }
       }
@@ -202,7 +225,7 @@ export class RaceManager {
       if (this.replayFrames.length < 7200) {
         this.replayFrames.push({
           t: this.raceTime,
-          cars: this.racers.map((r) => [r.car.pos.x, r.car.pos.y, r.car.pos.z, r.car.quat.x, r.car.quat.y, r.car.quat.z, r.car.quat.w]),
+          cars: racers.map((r) => [r.car.pos.x, r.car.pos.y, r.car.pos.z, r.car.quat.x, r.car.quat.y, r.car.quat.z, r.car.quat.w]),
         });
       }
     }
@@ -233,7 +256,10 @@ export class RaceManager {
     const f = this.bestGhostFrames, idx = Math.floor(lapTime * 30);
     if (!f || idx < 0 || idx >= f.length - 1) return null;
     const a = f[idx], b = f[idx + 1], t = lapTime * 30 - idx;
-    return { pos: [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t], quat: [a[3] + (b[3] - a[3]) * t, a[4] + (b[4] - a[4]) * t, a[5] + (b[5] - a[5]) * t, a[6] + (b[6] - a[6]) * t] };
+    const out = this._ghostOut;
+    out.pos[0] = a[0] + (b[0] - a[0]) * t; out.pos[1] = a[1] + (b[1] - a[1]) * t; out.pos[2] = a[2] + (b[2] - a[2]) * t;
+    out.quat[0] = a[3] + (b[3] - a[3]) * t; out.quat[1] = a[4] + (b[4] - a[4]) * t; out.quat[2] = a[5] + (b[5] - a[5]) * t; out.quat[3] = a[6] + (b[6] - a[6]) * t;
+    return out;
   }
 
   _buildResults() {
@@ -252,7 +278,7 @@ export class RaceManager {
     });
   }
 
-  getPlayerRacer() { return this.racers.find((r) => r.isPlayer) || this.racers[0]; }
+  getPlayerRacer() { return this._playerRacer || this.racers[0]; }
 }
 
 const fwdDot = (q, t) => (-2 * (q.x * q.z + q.w * q.y)) * t.x + (-2 * (q.y * q.z - q.w * q.x)) * t.y - (1 - 2 * (q.x * q.x + q.y * q.y)) * t.z;

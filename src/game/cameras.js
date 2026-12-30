@@ -31,15 +31,49 @@ export class CameraController {
     this._smoothChaseDir = new THREE.Vector3(0, 0, -1);
     this._chaseRight = new THREE.Vector3(1, 0, 0);
     this._lookDir = new THREE.Vector3(0, 0, -1);
+    this._cachedAspect = -1;
+    this._cachedMob = false;
+    this._lastProjAspect = camera.aspect;
+    this._coarseMq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(pointer: coarse)') : null;
+    this._isCoarse = !!this._coarseMq?.matches;
+    this._vpHeight = typeof window !== 'undefined' ? (window.visualViewport?.height || window.innerHeight) : 0;
+    this._onResize = () => {
+      this._isCoarse = !!this._coarseMq?.matches;
+      this._vpHeight = window.visualViewport?.height || window.innerHeight;
+      this._cachedAspect = -1;
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', this._onResize, { passive: true });
+      window.visualViewport?.addEventListener?.('resize', this._onResize, { passive: true });
+    }
   }
 
   setMode(mode) { if (CAMERA_MODES.includes(mode)) this.mode = mode; }
   cycleMode() { this.mode = CAMERA_MODES[(CAMERA_MODES.indexOf(this.mode) + 1) % CAMERA_MODES.length]; return this.mode; }
   _isMobileLandscape() {
     if (typeof window === 'undefined') return false;
-    const h = window.visualViewport?.height || window.innerHeight;
-    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
-    return (h <= 540 || coarse) && this.camera.aspect > 1.35;
+    const aspect = this.camera.aspect;
+    if (aspect !== this._cachedAspect) {
+      this._cachedAspect = aspect;
+      this._cachedMob = (this._vpHeight <= 540 || this._isCoarse) && aspect > 1.35;
+    }
+    return this._cachedMob;
+  }
+
+  _setFov(newFov) {
+    if (Math.abs(newFov - this.camera.fov) > 1e-4 || this.camera.aspect !== this._lastProjAspect) {
+      this.camera.fov = newFov;
+      this.camera.updateProjectionMatrix();
+      this._lastProjAspect = this.camera.aspect;
+    }
+  }
+
+  dispose() {
+    if (typeof window !== 'undefined' && this._onResize) {
+      window.removeEventListener('resize', this._onResize);
+      window.visualViewport?.removeEventListener?.('resize', this._onResize);
+    }
   }
 
   snapToCar(carPhys) {
@@ -75,12 +109,12 @@ export class CameraController {
     const sx = (Math.sin(elapsed * 17.3) * 0.6 + Math.cos(elapsed * 26.7) * 0.4) * this.shakeAmt;
     const sy = (Math.cos(elapsed * 19.1) * 0.6 + Math.sin(elapsed * 29.3) * 0.4) * this.shakeAmt;
 
+    const mob = this._isMobileLandscape();
     const isUltraWide = this.camera.aspect > 1.95;
     let targetFov = this.mode === 'chase' ? THREE.MathUtils.lerp(62, 80, speedNorm)
       : this.mode === 'cockpit' ? THREE.MathUtils.lerp(68, 78, speedNorm) : THREE.MathUtils.lerp(66, 84, speedNorm);
-    if (isUltraWide) targetFov = Math.max(56, targetFov - (this._isMobileLandscape() ? 2 : 4));
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov + this._boostFov, Math.min(1, dt * 6.5));
-    this.camera.updateProjectionMatrix();
+    if (isUltraWide) targetFov = Math.max(56, targetFov - (mob ? 2 : 4));
+    this._setFov(THREE.MathUtils.lerp(this.camera.fov, targetFov + this._boostFov, Math.min(1, dt * 6.5)));
 
     if (lookBack) {
       this._targetPos.copy(basePos).addScaledVector(this._fwd, 5.4).addScaledVector(this._up, 1.85);
@@ -92,7 +126,6 @@ export class CameraController {
     }
 
     if (this.mode === 'chase') {
-      const mob = this._isMobileLandscape();
       const vHoriz = Math.hypot(carPhys.vel.x, carPhys.vel.z);
       const movingFwd = carPhys.vel.dot(this._fwd) > 2.0 && vHoriz > 10.0;
       const absDriftDeg = Math.abs(tel.driftAngle || 0);
@@ -191,15 +224,13 @@ export class CameraController {
     }
     if (bestIdx !== this.tvIndex && this.tvSwitchTimer <= 0) { this.tvIndex = bestIdx; this.tvSwitchTimer = 1.6; }
     this.camera.position.copy((tvCameras[this.tvIndex] || tvCameras[0]).pos);
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, THREE.MathUtils.clamp(58 - Math.sqrt(bestD2) * 0.25, 22, 52), Math.min(1, dt * 4));
-    this.camera.updateProjectionMatrix();
+    this._setFov(THREE.MathUtils.lerp(this.camera.fov, THREE.MathUtils.clamp(58 - Math.sqrt(bestD2) * 0.25, 22, 52), Math.min(1, dt * 4)));
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(targetPos.x, targetPos.y + 0.4, targetPos.z);
   }
 
   snapShowroom(centerPos) {
-    this.camera.fov = this._isMobileLandscape() ? 40 : 42;
-    this.camera.updateProjectionMatrix();
+    this._setFov(this._isMobileLandscape() ? 40 : 42);
     this.updateShowroom(0, centerPos, 0);
   }
 
@@ -217,8 +248,7 @@ export class CameraController {
     } else {
       this._targetLook.set(centerPos.x, centerPos.y - 1.08, centerPos.z);
     }
-    this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, mob ? 40 : 42, Math.min(1, dt * 6));
-    this.camera.updateProjectionMatrix();
+    this._setFov(THREE.MathUtils.lerp(this.camera.fov, mob ? 40 : 42, Math.min(1, dt * 6)));
     this.camera.up.set(0, 1, 0);
     this.camera.lookAt(this._targetLook);
   }

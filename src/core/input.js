@@ -85,18 +85,35 @@ export class InputManager {
     }
   }
 
+  _gpEdge(gp, i) {
+    const p = !!gp.buttons[i]?.pressed;
+    const hit = p && !this._prevButtons[i];
+    this._prevButtons[i] = p;
+    return hit;
+  }
+
   _pollGamepad() {
     if (this.gamepadIndex === null || !navigator.getGamepads) return null;
     const gp = navigator.getGamepads()[this.gamepadIndex];
     if (!gp) return null;
     const raw = gp.axes[0] || 0;
     const steer = Math.abs(raw) < 0.08 ? 0 : Math.sign(raw) * ((Math.abs(raw) - 0.08) / 0.92);
-    const edge = (i) => { const p = !!gp.buttons[i]?.pressed; const hit = p && !this._prevButtons[i]; this._prevButtons[i] = p; return hit; };
-    return {
-      steer, throttle: gp.buttons[7]?.value || 0, brake: gp.buttons[6]?.value || 0,
-      boost: !!(gp.buttons[0]?.pressed || gp.buttons[2]?.pressed), handbrake: !!gp.buttons[10]?.pressed,
-      lookBack: !!gp.buttons[3]?.pressed, shiftUp: edge(5), shiftDown: edge(4), camera: edge(1), pause: edge(9), reset: edge(8),
-    };
+    const out = this._gpState || (this._gpState = {
+      steer: 0, throttle: 0, brake: 0, boost: false, handbrake: false,
+      lookBack: false, shiftUp: false, shiftDown: false, camera: false, pause: false, reset: false,
+    });
+    out.steer = steer;
+    out.throttle = gp.buttons[7]?.value || 0;
+    out.brake = gp.buttons[6]?.value || 0;
+    out.boost = !!(gp.buttons[0]?.pressed || gp.buttons[2]?.pressed);
+    out.handbrake = !!gp.buttons[10]?.pressed;
+    out.lookBack = !!gp.buttons[3]?.pressed;
+    out.shiftUp = this._gpEdge(gp, 5);
+    out.shiftDown = this._gpEdge(gp, 4);
+    out.camera = this._gpEdge(gp, 1);
+    out.pause = this._gpEdge(gp, 9);
+    out.reset = this._gpEdge(gp, 8);
+    return out;
   }
 
   update() {
@@ -144,12 +161,24 @@ export class InputManager {
     }
 
     this.edgePressed.clear();
-    Object.assign(this.state, {
-      throttle, brake, steer, rawSteerInput: steer,
-      handbrake, boost, shiftUp, shiftDown, camera, reset, pause, lookBack,
-      isKeyboardSteer, isAnalogThrottle, isAnalogBrake, steerSensitivity,
-    });
-    return this.state;
+    const st = this.state;
+    st.throttle = throttle;
+    st.brake = brake;
+    st.steer = steer;
+    st.rawSteerInput = steer;
+    st.handbrake = handbrake;
+    st.boost = boost;
+    st.shiftUp = shiftUp;
+    st.shiftDown = shiftDown;
+    st.camera = camera;
+    st.reset = reset;
+    st.pause = pause;
+    st.lookBack = lookBack;
+    st.isKeyboardSteer = isKeyboardSteer;
+    st.isAnalogThrottle = isAnalogThrottle;
+    st.isAnalogBrake = isAnalogBrake;
+    st.steerSensitivity = steerSensitivity;
+    return st;
   }
 
   consumeTransient() {

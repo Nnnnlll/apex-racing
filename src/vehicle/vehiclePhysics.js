@@ -63,6 +63,8 @@ export class VehiclePhysics {
     this.revLimiter = false; this.throttleApplied = 0; this.brakeApplied = 0;
     this.steerNormalized = 0; this.steerAngle = 0; this.upsideDownTimer = 0;
     this.trackHint = -1; this.lastValidProj = null; this._tcsMult = 1.0; this._justReset = true;
+    this._lastValidProj = { height: 0, normal: new THREE.Vector3(0, 1, 0), surface: 'asphalt', mu: 1.0, lateral: 0, index: 0, s: 0, wallOffset: 0, sample: null };
+    this._wheelDriveT = [0, 0, 0, 0];
     this._thrEnv = 0; this._brkEnv = 0; this._steerHold = 0; this._prevSteerSign = 0;
     this.ers = 1.0; this._backfire = 0; this._brakeHeat = 0; this._wasBoosting = false; this._driftIntentTimer = 0; this._driftIntentTimer = 0;
 
@@ -454,7 +456,9 @@ export class VehiclePhysics {
     }
 
     const lsdT = clamp(this.params.lsdStiffness * (rl.omega - rr.omega), -this.params.lsdMaxTorque, this.params.lsdMaxTorque);
-    const wheelDriveT = [0, 0, driveTorqueTotal * 0.5 - lsdT, driveTorqueTotal * 0.5 + lsdT];
+    const wheelDriveT = this._wheelDriveT;
+    wheelDriveT[2] = driveTorqueTotal * 0.5 - lsdT;
+    wheelDriveT[3] = driveTorqueTotal * 0.5 + lsdT;
     const staticHold = (lockFirstGear && vAbs < 1.0) || (vAbs < 0.5 && throttleIn < 0.05 && !handbrake);
 
     // 4. Tire forces (combined-slip Pacejka)
@@ -732,7 +736,17 @@ export class VehiclePhysics {
     // 6. Guardrail collision & safety net
     const proj = groundProvider(this.pos.x, this.pos.z, this.trackHint, wetFactor);
     if (proj && proj.wallOffset && proj.sample) {
-      this.lastValidProj = proj; this.trackHint = proj.index;
+      const lp = this._lastValidProj;
+      lp.height = proj.height;
+      if (proj.normal) lp.normal.copy(proj.normal);
+      lp.surface = proj.surface;
+      lp.mu = proj.mu;
+      lp.lateral = proj.lateral;
+      lp.index = proj.index;
+      lp.s = proj.s;
+      lp.wallOffset = proj.wallOffset;
+      lp.sample = proj.sample;
+      this.lastValidProj = lp; this.trackHint = proj.index;
       const right = proj.sample.right, tang = proj.sample.tangent;
       // Exact visual car body half-extents (nose 2.20m, side fender 0.96m) — eliminates phantom air bounce
       const halfExtent = Math.abs(this._fwd.x * right.x + this._fwd.z * right.z) * 2.20
@@ -788,13 +802,18 @@ export class VehiclePhysics {
 
 const _cA = [new THREE.Vector3(), new THREE.Vector3()], _cB = [new THREE.Vector3(), new THREE.Vector3()];
 const _fwdA = new THREE.Vector3(), _fwdB = new THREE.Vector3(), _diff = new THREE.Vector3(), _relVel = new THREE.Vector3();
+const _collisionHits = [];
+const _collisionHitPool = [];
 
 export function resolveCarCollisions(cars) {
-  const minDist = 2.2, minDistSq = 4.84, hits = [];
+  const minDist = 2.2, minDistSq = 4.84;
+  let hitCount = 0;
+  _collisionHits.length = 0;
   for (let i = 0; i < cars.length; i++) {
     for (let j = i + 1; j < cars.length; j++) {
       const a = cars[i], b = cars[j];
-      if ((a.pos.x - b.pos.x) ** 2 + (a.pos.z - b.pos.z) ** 2 > 28) continue;
+      const ddx = a.pos.x - b.pos.x, ddz = a.pos.z - b.pos.z;
+      if (ddx * ddx + ddz * ddz > 28) continue;
       _fwdA.set(0, 0, -1).applyQuaternion(a.quat); _fwdB.set(0, 0, -1).applyQuaternion(b.quat);
       _cA[0].copy(a.pos).addScaledVector(_fwdA, 1.15); _cA[1].copy(a.pos).addScaledVector(_fwdA, -1.15);
       _cB[0].copy(b.pos).addScaledVector(_fwdB, 1.15); _cB[1].copy(b.pos).addScaledVector(_fwdB, -1.15);
@@ -812,11 +831,19 @@ export function resolveCarCollisions(cars) {
             const jImp = (-1.2 * vn) / invSum;
             a.vel.addScaledVector(_diff, -jImp * a.invMass); b.vel.addScaledVector(_diff, jImp * b.invMass);
             a.angVel.x *= 0.25; a.angVel.y *= 0.65; a.angVel.z *= 0.25; b.angVel.x *= 0.25; b.angVel.y *= 0.65; b.angVel.z *= 0.25;
-            hits.push({ i, j, intensity: clamp(-vn / 14, 0.05, 1.0), point: _cA[ca].clone().lerp(_cB[cb], 0.5) });
+            let h = _collisionHitPool[hitCount];
+            if (!h) {
+              h = { i: 0, j: 0, intensity: 0, point: new THREE.Vector3() };
+              _collisionHitPool[hitCount] = h;
+            }
+            h.i = i; h.j = j;
+            h.intensity = clamp(-vn / 14, 0.05, 1.0);
+            h.point.copy(_cA[ca]).lerp(_cB[cb], 0.5);
+            _collisionHits[hitCount++] = h;
           }
         }
       }
     }
   }
-  return hits;
+  return _collisionHits;
 }
