@@ -188,35 +188,36 @@ uniform float uBoost;
 uniform float uTime;
 
 void mainImage(const in vec4 inputColor, const in vec2 uv, out vec4 outputColor) {
-  // Protect player car body, taillights & immediate road ahead so center stays tack-sharp
-  float carProtect = smoothstep(0.19, 0.54, length(vec2((uv.x - 0.5) * 1.15, (uv.y - 0.35) * 1.45)));
-  if (carProtect <= 0.001) {
+  // Protect the entire central tunnel (player car + distant road + horizon vanishing point) so forward vision stays 100% tack-sharp
+  vec2 focusDelta = vec2((uv.x - 0.5) * 1.25, (uv.y - 0.48) * 1.35);
+  float edgeMask = smoothstep(0.34, 0.66, length(focusDelta));
+  if (edgeMask <= 0.001) {
     outputColor = inputColor;
     return;
   }
 
-  vec2 center = vec2(0.5, 0.46);
+  vec2 center = vec2(0.5, 0.52);
   vec2 c = uv - center;
   float dist = length(c);
   vec2 dir = dist > 0.0001 ? c / dist : vec2(0.0);
 
-  float radialMask = smoothstep(0.12, 0.72, dist);
-  float warp = clamp(uSpeedNorm * uSpeedNorm + uBoost * 0.65, 0.0, 1.25);
-  float blur = warp * radialMask * carProtect * (0.011 + uBoost * 0.007);
-  float ca = (0.00012 + uSpeedNorm * 0.00038 + uBoost * 0.00055) * dist * carProtect;
+  float warp = clamp(uSpeedNorm * uSpeedNorm + uBoost * 0.65, 0.0, 1.2);
+  float blur = warp * edgeMask * (0.0085 + uBoost * 0.006);
+  float ca = (uSpeedNorm * 0.00028 + uBoost * 0.00045) * edgeMask;
 
-  vec3 col = vec3(
+  vec3 col = ca > 0.00005 ? vec3(
     texture2D(inputBuffer, clamp(uv + dir * ca, vec2(0.001), vec2(0.999))).r,
     inputColor.g,
     texture2D(inputBuffer, clamp(uv - dir * ca, vec2(0.001), vec2(0.999))).b
-  );
+  ) : inputColor.rgb;
+
   if (blur > 0.00025) {
-    // 8-sample Gaussian-weighted radial motion blur along vanishing-point rays
-    vec3 acc = col * 0.24;
-    float wSum = 0.24;
-    const float weights[8] = float[8](0.18, 0.16, 0.13, 0.10, 0.075, 0.055, 0.038, 0.022);
-    for (int i = 0; i < 8; i++) {
-      float t = float(i + 1) / 8.0;
+    // 6-sample Gaussian-weighted peripheral radial motion blur along vanishing-point rays
+    vec3 acc = col * 0.28;
+    float wSum = 0.28;
+    const float weights[6] = float[6](0.20, 0.17, 0.14, 0.10, 0.07, 0.04);
+    for (int i = 0; i < 6; i++) {
+      float t = float(i + 1) / 6.0;
       vec2 suv = clamp(uv - dir * blur * t, vec2(0.001), vec2(0.999));
       acc += texture2D(inputBuffer, suv).rgb * weights[i];
       wSum += weights[i];

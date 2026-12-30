@@ -751,11 +751,11 @@ class ApexGame {
           const avg = this._autoSamples.reduce((a, b) => a + b, 0) / this._autoSamples.length;
           this._autoSamples.length = 0;
           const target = this.loop.maxFps || 120;
-          const lowMark = target >= 90 ? Math.max(54, target * 0.68) : target === 60 ? 50 : 24;
+          const lowMark = target >= 90 ? Math.max(60, target * 0.72) : target === 60 ? 50 : 24;
           if (avg < lowMark) {
             this._autoGoodStreak = 0;
-            if (this._autoDpr > 0.72 && this.sessionQuality !== 'low') {
-              this._autoDpr = Math.max(0.68, +(this._autoDpr - 0.10).toFixed(2));
+            if (this._autoDpr > 0.84 && this.sessionQuality !== 'low') {
+              this._autoDpr = Math.max(0.82, +(this._autoDpr - 0.06).toFixed(2));
               this.renderer.setDynamicDprScale(this._autoDpr);
               this._autoCooldown = 4.5;
             } else {
