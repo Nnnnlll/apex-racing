@@ -110,7 +110,8 @@ class ApexGame {
       this.sessionQuality = 'low'; this.renderer.applyQuality('low');
     }
     this.env = new EnvironmentSystem(this.scene, this.renderer.renderer, (QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize);
-    this.env.configureDynamicProbe(this.sessionQuality);
+    this.env.setShadowSize((QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize, IS_COARSE);
+    this.env.configureDynamicProbe(this.sessionQuality, IS_COARSE);
     await this._yield();
     this.screens.showLoading(0.32, '加载摄影级 PBR 地表材质...');
     this.textures = createTextures(this.renderer.maxAnisotropy);
@@ -389,8 +390,8 @@ class ApexGame {
         : s.quality;
       this._autoDpr = 1.0; this._autoSamples = []; this._autoWarmup = 4.0; this._autoCooldown = 0;
       this.renderer.applyQuality(this.sessionQuality);
-      this.env.setShadowSize((QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize);
-      this.env.configureDynamicProbe(this.sessionQuality);
+      this.env.setShadowSize((QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize, IS_COARSE);
+      this.env.configureDynamicProbe(this.sessionQuality, IS_COARSE);
       this._probeNeedsFull = true;
       this.scenery?.setShadows?.(this.sessionQuality === 'high' || this.sessionQuality === 'ultra');
       if (this.track) { this.env.apply(this._timeMode(), this._isRain(), this.renderer); this.scenery?.syncEnvironment?.(this.env); }
@@ -674,7 +675,8 @@ class ApexGame {
       r.visual.updateLod?.(r.visual.root.position.distanceToSquared(camPos));
     }
     this.particles.updateSlipstream(dt, pR.visual.root.position, pR.visual.root.quaternion, pR.car.telemetry.speedAbs, this.state === APP.RACING ? (pR.car.telemetry.slipstream || 0) : 0);
-    this.env.followTarget(pR.visual.root.position);
+    const updateShadow = this.renderer.prepareShadowStep(dt);
+    this.env.followTarget(pR.visual.root.position, updateShadow);
     this.env.update?.(dt, elapsed); this.scenery.update(elapsed); this.particles.update(dt, this.camera.position);
     const wetAudio = this._isRain() ? 1 : 0;
     const audioExtra = this._audioExtra;
@@ -754,21 +756,20 @@ class ApexGame {
           const lowMark = target >= 90 ? Math.max(60, target * 0.72) : target === 60 ? 50 : 24;
           if (avg < lowMark) {
             this._autoGoodStreak = 0;
-            if (this._autoDpr > 0.84 && this.sessionQuality !== 'low') {
-              this._autoDpr = Math.max(0.82, +(this._autoDpr - 0.06).toFixed(2));
+            // Preserve crisp sharpness & full visual features: gently trim DPR to 0.90 floor,
+            // and at most step ultra -> high (never silently nuke shadows/N8AO/Bloom/AA down to medium/low).
+            if (this._autoDpr > 0.91 && this.sessionQuality !== 'low') {
+              this._autoDpr = Math.max(0.90, +(this._autoDpr - 0.05).toFixed(2));
               this.renderer.setDynamicDprScale(this._autoDpr);
-              this._autoCooldown = 4.5;
-            } else {
-              const order = ['ultra', 'high', 'medium', 'low'];
-              const idx = order.indexOf(this.sessionQuality);
-              if (idx >= 0 && idx < order.length - 1) {
-                this.sessionQuality = order[idx + 1];
-                this._autoDpr = 1.0;
-                this.renderer.applyQuality(this.sessionQuality);
-                this.env.setShadowSize((QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.low).shadowSize);
-                this.scenery?.setShadows?.(this.sessionQuality === 'high' || this.sessionQuality === 'ultra');
-                this._autoCooldown = 7.0;
-              }
+              this._autoCooldown = 5.0;
+            } else if (this.sessionQuality === 'ultra') {
+              this.sessionQuality = 'high';
+              this._autoDpr = 1.0;
+              this.renderer.applyQuality(this.sessionQuality);
+              this.env.configureDynamicProbe(this.sessionQuality, IS_COARSE);
+              this.env.setShadowSize((QUALITY_PRESETS[this.sessionQuality] || QUALITY_PRESETS.high).shadowSize, IS_COARSE);
+              this.scenery?.setShadows?.(true);
+              this._autoCooldown = 8.0;
             }
           } else if (avg >= target * 0.96 && this._autoDpr < 1.0) {
             this._autoGoodStreak = (this._autoGoodStreak || 0) + 1;

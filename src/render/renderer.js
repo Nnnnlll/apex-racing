@@ -36,9 +36,10 @@ export class GameRenderer {
     this._savedGrade = null;
     this._savedAtmo = null;
 
+    const coarseInit = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches;
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: false,
+      antialias: coarseInit,
       precision: 'highp',
       powerPreference: 'high-performance',
       stencil: false,
@@ -74,10 +75,14 @@ export class GameRenderer {
       ? gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float')
       : gl.getExtension('EXT_color_buffer_half_float'));
 
+    // Mobile uses native hardware 4x MSAA direct rendering (1 forward pass instead of ~18 HalfFloat FBO passes)
+    // for locked 120 FPS, low thermals, and razor-sharp distant lines; desktop keeps full EffectComposer pipeline.
+    this._useDirectMobile = this.isCoarsePointer && !this.isSoftwareRenderer;
     this.composer = new EffectComposer(this.renderer, {
       frameBufferType: hasHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
       multisampling: 0,
     });
+    this._shadowFrame = 0;
 
     this.renderPass = new RenderPass(this.scene, this.camera);
 
@@ -92,6 +97,7 @@ export class GameRenderer {
     this.n8aoPass.configuration.color.setHex(0x1e2328);
     this.n8aoPass.configuration.halfRes = true;
     this.n8aoPass.configuration.screenSpaceRadius = false;
+    this.n8aoPass.configuration.neuralDenoise = false;
     this.n8aoPass.configuration.aoSamples = this.isCoarsePointer ? 6 : 12;
     this.n8aoPass.configuration.denoiseSamples = this.isCoarsePointer ? 3 : 4;
     this.n8aoPass.configuration.denoiseRadius = 8;
@@ -101,6 +107,7 @@ export class GameRenderer {
     this.aerialEffect = new AerialPerspectiveEffect();
     this.exposureEffect = new LinearExposureEffect(this._exposure);
     const initialBloomOn = this.preset.bloom !== undefined ? !!this.preset.bloom : this.preset.postMode === 'full';
+    const bloomScale = this.isCoarsePointer ? 0.35 : 0.5;
     this.bloomEffect = new BloomEffect({
       blendFunction: initialBloomOn ? BlendFunction.SCREEN : BlendFunction.SKIP,
       mipmapBlur: true,
@@ -108,9 +115,10 @@ export class GameRenderer {
       luminanceSmoothing: 0.22,
       intensity: this._bloomIntensity,
       radius: 0.68,
-      levels: this.isCoarsePointer ? 4 : 5,
+      levels: this.isCoarsePointer ? 3 : 5,
+      resolutionScale: bloomScale,
     });
-    this.bloomEffect.luminancePass.resolution.scale = 0.5;
+    this.bloomEffect.luminancePass.resolution.scale = bloomScale;
     const origBloomUpdate = this.bloomEffect.update.bind(this.bloomEffect);
     this.bloomEffect.update = (renderer, inputBuffer, deltaTime) => {
       if (this.bloomEffect.blendMode.blendFunction === BlendFunction.SKIP) return;
@@ -164,7 +172,7 @@ export class GameRenderer {
   }
 
   usesAerialPerspective() {
-    return this.preset.postMode !== 'off';
+    return !this._useDirectMobile && this.preset.postMode !== 'off';
   }
 
   _getViewportSize() {
@@ -220,29 +228,25 @@ export class GameRenderer {
     this.dynamicDprScale = 1.0;
     this.renderer.setPixelRatio(this._computePixelRatio(qualityKey, p));
     this.renderer.shadowMap.enabled = p.shadowsEnabled;
+    this.renderer.shadowMap.autoUpdate = true;
     this.renderer.shadowMap.needsUpdate = true;
 
-    const usePost = p.postMode !== 'off';
+    const usePost = !this._useDirectMobile && p.postMode !== 'off';
     this.renderer.toneMapping = usePost ? THREE.NoToneMapping : THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = this._exposure;
 
-    const isFull = p.postMode === 'full';
+    const isFull = usePost && p.postMode === 'full';
     const isUltra = qualityKey === 'ultra';
     this.n8aoPass.enabled = isFull;
     if (isFull) {
-      if (this.isCoarsePointer) {
-        this.n8aoPass.configuration.aoSamples = isUltra ? 8 : 6;
-        this.n8aoPass.configuration.denoiseSamples = isUltra ? 4 : 3;
-        this.n8aoPass.configuration.denoiseIterations = 1;
-      } else {
-        this.n8aoPass.configuration.aoSamples = isUltra ? 16 : 12;
-        this.n8aoPass.configuration.denoiseSamples = isUltra ? 6 : 4;
-        this.n8aoPass.configuration.denoiseIterations = 2;
-      }
+      this.n8aoPass.configuration.neuralDenoise = false;
+      this.n8aoPass.configuration.aoSamples = isUltra ? 16 : 12;
+      this.n8aoPass.configuration.denoiseSamples = isUltra ? 6 : 4;
+      this.n8aoPass.configuration.denoiseIterations = 2;
       this.n8aoPass.configuration.intensity = this._showroomMode ? 1.45 : this._aoIntensity;
     }
 
-    const bloomOn = p.bloom !== undefined ? !!p.bloom : isFull;
+    const bloomOn = usePost && (p.bloom !== undefined ? !!p.bloom : isFull);
     const targetBloomBlend = bloomOn ? BlendFunction.SCREEN : BlendFunction.SKIP;
     if (this.bloomEffect.blendMode.blendFunction !== targetBloomBlend) {
       this.bloomEffect.blendMode.blendFunction = targetBloomBlend;
@@ -250,12 +254,12 @@ export class GameRenderer {
     this.bloomEffect.blendMode.opacity.value = bloomOn ? 1.0 : 0.0;
     this.bloomEffect.intensity = bloomOn ? this._bloomIntensity : 0.0;
 
-    // Select split HDR Bloom path vs. merged single-pass path (eliminates 1 full-screen HalfFloat pass!)
+    // Select split HDR Bloom path vs. merged single-pass path (desktop only; mobile uses direct 4x MSAA)
     this.atmoPass.enabled = usePost && bloomOn;
     this.postPass.enabled = usePost && bloomOn;
     this.mergedPostPass.enabled = usePost && !bloomOn;
 
-    this.smaaPass.enabled = !!p.aa;
+    this.smaaPass.enabled = usePost && !!p.aa;
     this.aerialEffect.uniforms.get('uEnabled').value = usePost && !this._showroomMode ? 1.0 : 0.0;
     this.speedPass.enabled = isFull && (this.speedEffect.uniforms.get('uSpeedNorm').value > 0.001 || this.speedEffect.uniforms.get('uBoost').value > 0.001);
     this.resize();
@@ -362,7 +366,7 @@ export class GameRenderer {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
-    if (this.preset.postMode !== 'off') {
+    if (!this._useDirectMobile && this.preset.postMode !== 'off') {
       this.composer.setSize(w, h, false);
     }
   }
@@ -382,9 +386,20 @@ export class GameRenderer {
     this.render();
   }
 
+  prepareShadowStep(dt = 0.016) {
+    if (!this.renderer.shadowMap.enabled) return false;
+    if (this.renderer.shadowMap.autoUpdate) return true;
+    this._shadowFrame = (this._shadowFrame + 1) & 1;
+    // At >70 FPS on mobile, update shadows on alternating frames (~60Hz shadow refresh) to halve shadow GPU cost;
+    // at <=60 FPS or showroom/warmup, update every frame.
+    const shouldUpdate = this._showroomMode || !(dt > 0 && dt < 0.014) || this._shadowFrame === 0;
+    if (shouldUpdate) this.renderer.shadowMap.needsUpdate = true;
+    return shouldUpdate;
+  }
+
   render() {
     this.renderer.info.reset();
-    if (this.preset.postMode === 'off') {
+    if (this._useDirectMobile || this.preset.postMode === 'off') {
       this.renderer.render(this.scene, this.camera);
     } else {
       this.aerialEffect.syncCamera(this.camera);

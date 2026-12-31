@@ -520,28 +520,38 @@ export class EnvironmentSystem {
     }
   }
 
-  setShadowSize(size) {
+  setShadowSize(size, isCoarse = false) {
     if (size <= 0) { this.sunLight.castShadow = false; return; }
     this.sunLight.castShadow = true;
-    if (this.sunLight.shadow.mapSize.x !== size) {
-      this.sunLight.shadow.mapSize.set(size, size);
+    const effSize = isCoarse ? Math.min(size, 1024) : size;
+    const halfSpan = isCoarse ? 34 : 42;
+    const cam = this.sunLight.shadow.camera;
+    if (cam.right !== halfSpan) {
+      cam.left = -halfSpan; cam.right = halfSpan; cam.top = halfSpan; cam.bottom = -halfSpan;
+      cam.updateProjectionMatrix();
+    }
+    if (this.sunLight.shadow.mapSize.x !== effSize) {
+      this.sunLight.shadow.mapSize.set(effSize, effSize);
       if (this.sunLight.shadow.map) { this.sunLight.shadow.map.dispose(); this.sunLight.shadow.map = null; }
     }
   }
 
-  followTarget(pos) {
+  followTarget(pos, updateShadow = true) {
     if (this.sunLight.castShadow) {
-      const shadowSize = this.sunLight.shadow.mapSize.x || 2048;
-      const texelSize = 84 / shadowSize;
-      const rx = pos.dot(this._sunRight);
-      const ry = pos.dot(this._sunUp);
-      const dx = Math.round(rx / texelSize) * texelSize - rx;
-      const dy = Math.round(ry / texelSize) * texelSize - ry;
-      this._sunSnapPos.copy(pos)
-        .addScaledVector(this._sunRight, dx)
-        .addScaledVector(this._sunUp, dy);
-      this.sunLight.target.position.copy(this._sunSnapPos);
-      this.sunLight.position.copy(this._sunSnapPos).addScaledVector(this.sunDir, 180);
+      if (updateShadow) {
+        const shadowSize = this.sunLight.shadow.mapSize.x || 2048;
+        const span = (this.sunLight.shadow.camera.right || 42) * 2;
+      const texelSize = span / shadowSize;
+        const rx = pos.dot(this._sunRight);
+        const ry = pos.dot(this._sunUp);
+        const dx = Math.round(rx / texelSize) * texelSize - rx;
+        const dy = Math.round(ry / texelSize) * texelSize - ry;
+        this._sunSnapPos.copy(pos)
+          .addScaledVector(this._sunRight, dx)
+          .addScaledVector(this._sunUp, dy);
+        this.sunLight.target.position.copy(this._sunSnapPos);
+        this.sunLight.position.copy(this._sunSnapPos).addScaledVector(this.sunDir, 180);
+      }
     } else {
       this.sunLight.target.position.copy(pos);
       this.sunLight.position.copy(pos).addScaledVector(this.sunDir, 180);
@@ -570,13 +580,19 @@ export class EnvironmentSystem {
     return this.showroomEnvRT.texture;
   }
 
-  configureDynamicProbe(qualityKey = 'high') {
-    const cfg = {
+  configureDynamicProbe(qualityKey = 'high', isCoarse = false) {
+    const table = isCoarse ? {
+      ultra: { enabled: true, res: 128, faceInterval: 0.075 },
+      high: { enabled: true, res: 128, faceInterval: 0.075 },
+      medium: { enabled: true, res: 128, faceInterval: 0.090 },
+      low: { enabled: false, res: 0, faceInterval: 99 },
+    } : {
       ultra: { enabled: true, res: 256, faceInterval: 0.040 },
       high: { enabled: true, res: 128, faceInterval: 0.040 },
       medium: { enabled: true, res: 128, faceInterval: 0.055 },
       low: { enabled: false, res: 0, faceInterval: 99 },
-    }[qualityKey] || { enabled: true, res: 128, faceInterval: 0.040 };
+    };
+    const cfg = table[qualityKey] || { enabled: true, res: 128, faceInterval: isCoarse ? 0.075 : 0.040 };
 
     this._dynEnabled = cfg.enabled;
     this._dynFaceInterval = cfg.faceInterval;
